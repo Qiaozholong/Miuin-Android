@@ -1,0 +1,23 @@
+# Build outputs
+build/
+*.apk
+*.idsig
+
+# Local third-party sandbox jars (fetched locally, not committed)
+libs/*.jar
+
+# Local signing material (must never be committed)
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pass
+signing-password.txt
+
+# Python & OS clutter
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+.idea/
+*.iml

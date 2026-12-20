@@ -1,0 +1,742 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Miuin 公开版互动立绘</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 24%, #253459 0%, #161f38 52%, #10192b 100%);
+    font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  #stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: none;
+    cursor: pointer;
+    overflow: hidden;
+  }
+
+  /* Subtle ambient glow */
+  #stage::before {
+    content: "";
+    position: absolute;
+    width: min(72vw, 320px);
+    height: min(72vw, 320px);
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(126, 240, 212, 0.22) 0%, rgba(145, 148, 255, 0.14) 48%, rgba(16, 25, 43, 0) 74%);
+    filter: blur(8px);
+    pointer-events: none;
+    transition: transform 0.35s ease, opacity 0.35s ease;
+  }
+
+  #stage[data-expression="smile"]::before,
+  #stage[data-expression="pet"]::before {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+
+  #stage[data-expression="surprise"]::before {
+    transform: scale(1.18);
+  }
+
+  svg#portrait {
+    position: relative;
+    z-index: 1;
+    width: min(100%, 340px);
+    height: 100%;
+    max-height: 100%;
+    display: block;
+    overflow: visible;
+  }
+
+  .anim-soft {
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease;
+  }
+
+  .blush-group {
+    opacity: 0.42;
+    transition: opacity 0.25s ease;
+  }
+  #stage[data-expression="smile"] .blush-group { opacity: 0.72; }
+  #stage[data-expression="wink"] .blush-group { opacity: 0.78; }
+  #stage[data-expression="pet"] .blush-group { opacity: 0.92; }
+  #stage[data-expression="surprise"] .blush-group { opacity: 0.56; }
+
+  .sparkle-burst {
+    opacity: 0;
+    transform-origin: 160px 110px;
+    transform: scale(0.75);
+    transition: opacity 0.25s ease, transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #stage[data-expression="smile"] .sparkle-burst,
+  #stage[data-expression="wink"] .sparkle-burst,
+  #stage[data-expression="pet"] .sparkle-burst,
+  #stage[data-expression="surprise"] .sparkle-burst {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  .hit-zone {
+    fill: transparent;
+    cursor: pointer;
+  }
+
+  .ripple {
+    position: absolute;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid rgba(138, 244, 218, 0.85);
+    box-shadow: 0 0 12px rgba(154, 159, 255, 0.55);
+    pointer-events: none;
+    transform: translate(-50%, -50%) scale(0.5);
+    opacity: 0.95;
+    animation: rippleOut 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+    z-index: 3;
+  }
+
+  @keyframes rippleOut {
+    to {
+      transform: translate(-50%, -50%) scale(3.4);
+      opacity: 0;
+    }
+  }
+
+  .badge-public {
+    position: absolute;
+    left: 12px;
+    bottom: 10px;
+    z-index: 2;
+    font-size: 11px;
+    letter-spacing: 0.03em;
+    color: rgba(208, 238, 240, 0.76);
+    background: rgba(16, 25, 43, 0.52);
+    border: 1px solid rgba(154, 178, 255, 0.22);
+    border-radius: 999px;
+    padding: 3px 9px;
+    pointer-events: none;
+    backdrop-filter: blur(6px);
+  }
+
+  .expr-pill {
+    position: absolute;
+    right: 12px;
+    bottom: 10px;
+    z-index: 2;
+    font-size: 11px;
+    color: #c5fff0;
+    background: rgba(34, 62, 74, 0.68);
+    border: 1px solid rgba(126, 240, 212, 0.32);
+    border-radius: 999px;
+    padding: 3px 9px;
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 0.22s ease, transform 0.22s ease;
+  }
+  .expr-pill.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div id="stage" data-expression="idle" data-source="idle" aria-label="Miuin 互动立绘，轻点或轻抚头部与脸颊可互动">
+  <svg id="portrait" viewBox="0 0 320 260" role="img" aria-labelledby="portraitTitle">
+    <title id="portraitTitle">Miuin 公开版柔和矢量人像</title>
+    <defs>
+      <radialGradient id="haloGrad" cx="50%" cy="46%" r="52%">
+        <stop offset="0%" stop-color="#87f3d8" stop-opacity="0.34"/>
+        <stop offset="55%" stop-color="#8e97ff" stop-opacity="0.16"/>
+        <stop offset="100%" stop-color="#141e35" stop-opacity="0"/>
+      </radialGradient>
+
+      <linearGradient id="hairBackGrad" x1="20%" y1="0%" x2="80%" y2="100%">
+        <stop offset="0%" stop-color="#7c87e8"/>
+        <stop offset="52%" stop-color="#565fb6"/>
+        <stop offset="100%" stop-color="#3c4687"/>
+      </linearGradient>
+
+      <linearGradient id="hairFrontGrad" x1="15%" y1="0%" x2="85%" y2="100%">
+        <stop offset="0%" stop-color="#a8b4ff"/>
+        <stop offset="48%" stop-color="#7782e2"/>
+        <stop offset="100%" stop-color="#535eb2"/>
+      </linearGradient>
+
+      <linearGradient id="hairMintTint" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#a8ffea" stop-opacity="0.65"/>
+        <stop offset="100%" stop-color="#8898ff" stop-opacity="0.1"/>
+      </linearGradient>
+
+      <linearGradient id="skinGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+        <stop offset="0%" stop-color="#fff4ee"/>
+        <stop offset="72%" stop-color="#fde5da"/>
+        <stop offset="100%" stop-color="#f4d2c5"/>
+      </linearGradient>
+
+      <linearGradient id="irisGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+        <stop offset="0%" stop-color="#3c438b"/>
+        <stop offset="56%" stop-color="#6474de"/>
+        <stop offset="100%" stop-color="#80f2d7"/>
+      </linearGradient>
+
+      <linearGradient id="outfitGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+        <stop offset="0%" stop-color="#39487a"/>
+        <stop offset="100%" stop-color="#222d52"/>
+      </linearGradient>
+
+      <linearGradient id="mintRibbonGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#a5f9e3"/>
+        <stop offset="100%" stop-color="#5fd6be"/>
+      </linearGradient>
+
+      <radialGradient id="blushGrad" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#ff99b0" stop-opacity="0.72"/>
+        <stop offset="100%" stop-color="#ff99b0" stop-opacity="0"/>
+      </radialGradient>
+
+      <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+        <feGaussianBlur stdDeviation="2.5" result="blur"/>
+        <feMerge>
+          <feMergeNode in="blur"/>
+          <feMergeNode in="SourceGraphic"/>
+        </feMerge>
+      </filter>
+    </defs>
+
+    <!-- Ambient halo & decorative orbital ring -->
+    <g id="backdropRig">
+      <circle cx="160" cy="126" r="106" fill="url(#haloGrad)"/>
+      <ellipse cx="160" cy="134" rx="112" ry="34" fill="none" stroke="#8ff3d9" stroke-opacity="0.16" stroke-width="1.2" transform="rotate(-11 160 134)"/>
+      <circle cx="64" cy="76" r="2.2" fill="#9df7e2" opacity="0.55"/>
+      <circle cx="256" cy="92" r="2.6" fill="#b4bcff" opacity="0.6"/>
+      <circle cx="242" cy="184" r="1.8" fill="#9df7e2" opacity="0.45"/>
+      <circle cx="78" cy="176" r="2" fill="#c0c6ff" opacity="0.45"/>
+    </g>
+
+    <!-- Character body rig -->
+    <g id="bodyRig">
+      <!-- Back hair silhouette -->
+      <path d="M98 118 C92 162 88 206 104 234 C124 244 196 244 216 234 C232 206 228 162 222 118 C218 68 194 42 160 42 C126 42 102 68 98 118 Z"
+            fill="url(#hairBackGrad)"/>
+
+      <!-- Shoulders & soft collar -->
+      <g id="torsoGroup">
+        <path d="M84 260 C90 218 118 198 160 198 C202 198 230 218 236 260 Z"
+              fill="url(#outfitGrad)" stroke="#8898eb" stroke-opacity="0.35" stroke-width="1.4"/>
+        <!-- Light inner shirt collar -->
+        <path d="M134 202 L160 226 L186 202 C178 197 142 197 134 202 Z" fill="#e9f5ff"/>
+        <!-- Mint sailor-inspired trim -->
+        <path d="M114 210 C128 228 144 238 160 242 C176 238 192 228 206 210"
+              fill="none" stroke="#85f0d6" stroke-width="2.2" stroke-linecap="round" opacity="0.82"/>
+        <!-- Neck -->
+        <path d="M148 180 L148 205 C148 212 172 212 172 205 L172 180 Z" fill="#f3cfc2"/>
+        <ellipse cx="160" cy="192" rx="12" ry="5" fill="#dfb4a7" opacity="0.45"/>
+        <!-- Mint ribbon bow -->
+        <g id="ribbonGroup">
+          <path d="M160 218 L143 210 C139 216 140 225 145 228 Z" fill="url(#mintRibbonGrad)"/>
+          <path d="M160 218 L177 210 C181 216 180 225 175 228 Z" fill="url(#mintRibbonGrad)"/>
+          <path d="M156 222 L149 242 L156 239 Z" fill="#67d8c2"/>
+          <path d="M164 222 L171 242 L164 239 Z" fill="#67d8c2"/>
+          <circle cx="160" cy="219" r="5" fill="#c7fff1" stroke="#53c5ae" stroke-width="1.2"/>
+        </g>
+      </g>
+
+      <!-- Head rig (tilts & bounces independently) -->
+      <g id="headRig">
+        <!-- Soft ears -->
+        <ellipse cx="109" cy="144" rx="7" ry="11" fill="#f6d5c8"/>
+        <ellipse cx="211" cy="144" rx="7" ry="11" fill="#f6d5c8"/>
+
+        <!-- Face shape -->
+        <path d="M112 118 C112 82 132 66 160 66 C188 66 208 82 208 118 C208 156 188 188 160 190 C132 188 112 156 112 118 Z"
+              fill="url(#skinGrad)"/>
+
+        <!-- Soft cheeks blush -->
+        <g class="blush-group">
+          <ellipse cx="129" cy="153" rx="14" ry="8" fill="url(#blushGrad)"/>
+          <ellipse cx="191" cy="153" rx="14" ry="8" fill="url(#blushGrad)"/>
+        </g>
+
+        <!-- Eyebrows -->
+        <g id="browsGroup" fill="none" stroke="#50589e" stroke-width="2.6" stroke-linecap="round">
+          <path id="browLeft" d="M126 119 Q138 114 149 118"/>
+          <path id="browRight" d="M171 118 Q182 114 194 119"/>
+        </g>
+
+        <!-- Eyes container -->
+        <g id="eyesGroup">
+          <!-- Left Eye (open) -->
+          <g id="eyeLeftOpen">
+            <ellipse cx="137" cy="136" rx="12.5" ry="13.5" fill="#ffffff"/>
+            <g class="pupil-track">
+              <circle cx="137" cy="137" r="9.2" fill="url(#irisGrad)"/>
+              <circle cx="137" cy="137" r="4.5" fill="#232958"/>
+              <path d="M131 141 Q137 145 143 141" fill="none" stroke="#b9fff0" stroke-width="2" stroke-linecap="round" opacity="0.88"/>
+              <circle cx="133.2" cy="132.5" r="2.7" fill="#ffffff"/>
+              <circle cx="141.2" cy="140.5" r="1.4" fill="#e6fff9"/>
+            </g>
+            <path d="M123.5 132 C128 122 146 122 150.5 132" fill="none" stroke="#363d78" stroke-width="3.2" stroke-linecap="round"/>
+          </g>
+          <!-- Left Eye (closed / happy / blink) -->
+          <path id="eyeLeftClosed" d="M125 137 Q137 129 149 137" fill="none" stroke="#3c4483" stroke-width="3.2" stroke-linecap="round" opacity="0"/>
+
+          <!-- Right Eye (open) -->
+          <g id="eyeRightOpen">
+            <ellipse cx="183" cy="136" rx="12.5" ry="13.5" fill="#ffffff"/>
+            <g class="pupil-track">
+              <circle cx="183" cy="137" r="9.2" fill="url(#irisGrad)"/>
+              <circle cx="183" cy="137" r="4.5" fill="#232958"/>
+              <path d="M177 141 Q183 145 189 141" fill="none" stroke="#b9fff0" stroke-width="2" stroke-linecap="round" opacity="0.88"/>
+              <circle cx="179.2" cy="132.5" r="2.7" fill="#ffffff"/>
+              <circle cx="187.2" cy="140.5" r="1.4" fill="#e6fff9"/>
+            </g>
+            <path d="M169.5 132 C174 122 192 122 196.5 132" fill="none" stroke="#363d78" stroke-width="3.2" stroke-linecap="round"/>
+          </g>
+          <!-- Right Eye (closed / wink / blink) -->
+          <path id="eyeRightClosed" d="M171 137 Q183 129 195 137" fill="none" stroke="#3c4483" stroke-width="3.2" stroke-linecap="round" opacity="0"/>
+        </g>
+
+        <!-- Minimal soft nose hint -->
+        <path d="M159 149 Q160 152 161.5 150" fill="none" stroke="#d7a79a" stroke-width="1.5" stroke-linecap="round"/>
+
+        <!-- Mouth variants -->
+        <g id="mouthGroup">
+          <path id="mouthCalm" d="M152 164 Q160 169 168 164" fill="none" stroke="#c86f7b" stroke-width="2.4" stroke-linecap="round"/>
+          <path id="mouthSmile" d="M149 162 Q160 175 171 162 Q160 166 149 162 Z" fill="#e87e91" stroke="#b95a6d" stroke-width="1.6" stroke-linejoin="round" opacity="0"/>
+          <path id="mouthWink" d="M151 163 Q158 171 164 166 Q168 169 172 163" fill="none" stroke="#c86f7b" stroke-width="2.4" stroke-linecap="round" opacity="0"/>
+          <ellipse id="mouthSurprise" cx="160" cy="166" rx="5.2" ry="6.2" fill="#e87e91" stroke="#b95a6d" stroke-width="1.7" opacity="0"/>
+        </g>
+
+        <!-- Front hair & bangs -->
+        <g id="hairFrontGroup">
+          <!-- Side framing locks -->
+          <path d="M111 100 C100 132 100 170 112 200 C118 178 121 154 119 124 Z" fill="url(#hairFrontGrad)"/>
+          <path d="M209 100 C220 132 220 170 208 200 C202 178 199 154 201 124 Z" fill="url(#hairFrontGrad)"/>
+          <!-- Crown & soft layered bangs -->
+          <path d="M104 114 C104 68 128 45 160 45 C192 45 216 68 216 114 C208 98 200 92 192 112 C186 96 178 88 172 113 C164 95 156 92 149 114 C142 93 134 94 126 112 C120 94 112 99 104 114 Z"
+                fill="url(#hairFrontGrad)"/>
+          <!-- Soft mint sheen highlight on bangs -->
+          <path d="M122 83 Q160 68 198 83" fill="none" stroke="url(#hairMintTint)" stroke-width="5.5" stroke-linecap="round"/>
+          <!-- Small ahoge tuft -->
+          <path d="M160 46 C158 31 173 28 176 38 C169 37 165 41 164 46 Z" fill="#9da9ff"/>
+          <!-- Original mint star hairpin -->
+          <g transform="translate(196, 86) rotate(16)" filter="url(#softGlow)">
+            <path d="M0 -8 L2.4 -2.4 L8 0 L2.4 2.4 L0 8 L-2.4 2.4 L-8 0 L-2.4 -2.4 Z" fill="#9cf9e2"/>
+            <circle cx="0" cy="0" r="2.2" fill="#ffffff"/>
+          </g>
+        </g>
+
+        <!-- Reactive sparkles around head -->
+        <g class="sparkle-burst" filter="url(#softGlow)">
+          <path d="M88 92 L90.5 85 L93 92 L100 94.5 L93 97 L90.5 104 L88 97 L81 94.5 Z" fill="#9af8e2"/>
+          <path d="M228 84 L230 78 L232 84 L238 86 L232 88 L230 94 L228 88 L222 86 Z" fill="#b8beff"/>
+          <circle cx="222" cy="126" r="3" fill="#9af8e2" opacity="0.85"/>
+        </g>
+
+        <!-- Invisible interactive hit zones -->
+        <ellipse class="hit-zone" data-zone="head" cx="160" cy="84" rx="56" ry="38"/>
+        <ellipse class="hit-zone" data-zone="cheek" cx="128" cy="152" rx="19" ry="16"/>
+        <ellipse class="hit-zone" data-zone="cheek" cx="192" cy="152" rx="19" ry="16"/>
+      </g>
+
+      <ellipse class="hit-zone" data-zone="collar" cx="160" cy="222" rx="34" ry="20"/>
+    </g>
+  </svg>
+
+  <span class="badge-public">公开版立绘 · 可轻触互动</span>
+  <span id="exprPill" class="expr-pill" aria-hidden="true"></span>
+  <span id="liveStatus" class="sr-only" aria-live="polite"></span>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  const stage = document.getElementById('stage');
+  const bodyRig = document.getElementById('bodyRig');
+  const headRig = document.getElementById('headRig');
+  const browLeft = document.getElementById('browLeft');
+  const browRight = document.getElementById('browRight');
+  const eyeLeftOpen = document.getElementById('eyeLeftOpen');
+  const eyeRightOpen = document.getElementById('eyeRightOpen');
+  const eyeLeftClosed = document.getElementById('eyeLeftClosed');
+  const eyeRightClosed = document.getElementById('eyeRightClosed');
+  const mouthCalm = document.getElementById('mouthCalm');
+  const mouthSmile = document.getElementById('mouthSmile');
+  const mouthWink = document.getElementById('mouthWink');
+  const mouthSurprise = document.getElementById('mouthSurprise');
+  const pupilGroups = Array.from(document.querySelectorAll('.pupil-track'));
+  const exprPill = document.getElementById('exprPill');
+  const liveStatus = document.getElementById('liveStatus');
+
+  const VALID_DIALOG_KINDS = Object.freeze(['wink', 'smile', 'surprise']);
+  const EXPR_LABELS = {
+    smile: '微笑',
+    wink: '眨眼',
+    surprise: '惊讶',
+    pet: '轻抚中',
+  };
+
+  let lifecycleEpoch = 0;
+  let pendingTicket = null;
+
+  let currentExpr = 'idle';      // 'idle' | 'smile' | 'wink' | 'surprise' | 'pet'
+  let currentSource = 'idle';    // 'idle' | 'dialog' | 'touch'
+  let exprExpireAt = 0;
+
+  let targetGazeX = 0;
+  let targetGazeY = 0;
+  let gazeX = 0;
+  let gazeY = 0;
+  let bounceOffset = 0;
+  let bounceVel = 0;
+  let tiltAngle = 0;
+  let targetTilt = 0;
+
+  let isBlinking = false;
+  let nextBlinkAt = performance.now() + 2600;
+  let blinkEndAt = 0;
+
+  let rafId = 0;
+  let activePointer = null;
+  let pillTimer = 0;
+
+  function showExprPill(kind) {
+    window.clearTimeout(pillTimer);
+    const label = EXPR_LABELS[kind];
+    if (!label) {
+      exprPill.classList.remove('visible');
+      return;
+    }
+    exprPill.textContent = label;
+    exprPill.classList.add('visible');
+    liveStatus.textContent = '立绘表情：' + label;
+    if (kind !== 'pet') {
+      pillTimer = window.setTimeout(function () {
+        exprPill.classList.remove('visible');
+      }, 1900);
+    }
+  }
+
+  function applyFaceVisuals() {
+    stage.dataset.expression = currentExpr;
+    stage.dataset.source = currentSource;
+
+    const blink = isBlinking && currentExpr === 'idle';
+    const leftClosed = blink || currentExpr === 'pet';
+    const rightClosed = blink || currentExpr === 'pet' || currentExpr === 'wink';
+
+    eyeLeftOpen.style.opacity = leftClosed ? '0' : '1';
+    eyeLeftClosed.style.opacity = leftClosed ? '1' : '0';
+    eyeRightOpen.style.opacity = rightClosed ? '0' : '1';
+    eyeRightClosed.style.opacity = rightClosed ? '1' : '0';
+
+    if (currentExpr === 'wink') {
+      eyeRightClosed.setAttribute('d', 'M172 135 Q183 128 194 139');
+    } else if (currentExpr === 'pet') {
+      eyeLeftClosed.setAttribute('d', 'M125 138 Q137 128 149 138');
+      eyeRightClosed.setAttribute('d', 'M171 138 Q183 128 195 138');
+    } else {
+      eyeLeftClosed.setAttribute('d', 'M125 137 Q137 132 149 137');
+      eyeRightClosed.setAttribute('d', 'M171 137 Q183 132 195 137');
+    }
+
+    if (currentExpr === 'surprise') {
+      browLeft.setAttribute('d', 'M125 113 Q137 105 149 112');
+      browRight.setAttribute('d', 'M171 112 Q183 105 195 113');
+    } else if (currentExpr === 'smile' || currentExpr === 'pet') {
+      browLeft.setAttribute('d', 'M126 116 Q138 111 149 116');
+      browRight.setAttribute('d', 'M171 116 Q182 111 194 116');
+    } else if (currentExpr === 'wink') {
+      browLeft.setAttribute('d', 'M126 116 Q138 111 149 116');
+      browRight.setAttribute('d', 'M171 120 Q183 115 194 121');
+    } else {
+      browLeft.setAttribute('d', 'M126 119 Q138 114 149 118');
+      browRight.setAttribute('d', 'M171 118 Q182 114 194 119');
+    }
+
+    mouthCalm.style.opacity = currentExpr === 'idle' ? '1' : '0';
+    mouthSmile.style.opacity = (currentExpr === 'smile' || currentExpr === 'pet') ? '1' : '0';
+    mouthWink.style.opacity = currentExpr === 'wink' ? '1' : '0';
+    mouthSurprise.style.opacity = currentExpr === 'surprise' ? '1' : '0';
+  }
+
+  function setExpression(kind, source, durationMs) {
+    currentExpr = kind;
+    currentSource = source;
+    exprExpireAt = durationMs > 0 ? performance.now() + durationMs : 0;
+
+    if (kind === 'wink') {
+      targetTilt = -4.2;
+      bounceVel = -2.2;
+    } else if (kind === 'smile') {
+      targetTilt = 2.4;
+      bounceVel = -2.4;
+    } else if (kind === 'surprise') {
+      targetTilt = 0;
+      bounceVel = -3.8;
+    } else if (kind === 'pet') {
+      targetTilt = 3.2;
+    } else {
+      targetTilt = 0;
+    }
+
+    applyFaceVisuals();
+    if (kind !== 'idle') {
+      showExprPill(kind);
+    } else {
+      exprPill.classList.remove('visible');
+    }
+  }
+
+  function clearDialogState() {
+    pendingTicket = null;
+    if (currentSource === 'dialog') {
+      setExpression('idle', 'idle', 0);
+    }
+  }
+
+  function cancelTouchState() {
+    activePointer = null;
+    targetGazeX = 0;
+    targetGazeY = 0;
+    if (currentSource === 'touch' && currentExpr === 'pet') {
+      setExpression('smile', 'touch', 900);
+    }
+  }
+
+  function spawnRipple(clientX, clientY) {
+    const rect = stage.getBoundingClientRect();
+    const dot = document.createElement('span');
+    dot.className = 'ripple';
+    dot.style.left = (clientX - rect.left) + 'px';
+    dot.style.top = (clientY - rect.top) + 'px';
+    stage.appendChild(dot);
+    window.setTimeout(function () { dot.remove(); }, 600);
+  }
+
+  function updateGazeFromPointer(clientX, clientY) {
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const nx = ((clientX - rect.left) / rect.width - 0.5) * 2;
+    const ny = ((clientY - rect.top) / rect.height - 0.5) * 2;
+    targetGazeX = Math.max(-5.2, Math.min(5.2, nx * 5.2));
+    targetGazeY = Math.max(-3.2, Math.min(3.2, ny * 3.2));
+  }
+
+  stage.addEventListener('pointerdown', function (e) {
+    if (e.button && e.button !== 0) return;
+    const zone = e.target && e.target.dataset ? (e.target.dataset.zone || 'stage') : 'stage';
+    activePointer = {
+      id: e.pointerId,
+      zone: zone,
+      startX: e.clientX,
+      startY: e.clientY,
+      dragged: false,
+    };
+    try { stage.setPointerCapture(e.pointerId); } catch (_) {}
+    updateGazeFromPointer(e.clientX, e.clientY);
+  });
+
+  stage.addEventListener('pointermove', function (e) {
+    if (!activePointer || activePointer.id !== e.pointerId) return;
+    updateGazeFromPointer(e.clientX, e.clientY);
+    const dx = e.clientX - activePointer.startX;
+    const dy = e.clientY - activePointer.startY;
+    if (!activePointer.dragged && Math.hypot(dx, dy) > 12) {
+      activePointer.dragged = true;
+      if (activePointer.zone === 'head') {
+        setExpression('pet', 'touch', 0);
+      }
+    }
+    if (activePointer.dragged && activePointer.zone === 'head') {
+      targetTilt = Math.max(-6, Math.min(6, dx * 0.08));
+    }
+  });
+
+  function onPointerFinish(e, cancelled) {
+    if (!activePointer || activePointer.id !== e.pointerId) return;
+    const info = activePointer;
+    activePointer = null;
+    try { stage.releasePointerCapture(e.pointerId); } catch (_) {}
+
+    if (cancelled) {
+      targetGazeX = 0;
+      targetGazeY = 0;
+      if (currentSource === 'touch') {
+        setExpression('idle', 'idle', 0);
+      }
+      return;
+    }
+
+    if (info.dragged) {
+      if (info.zone === 'head') {
+        setExpression('smile', 'touch', 1100);
+      }
+    } else {
+      spawnRipple(e.clientX, e.clientY);
+      if (info.zone === 'cheek') {
+        setExpression('wink', 'touch', 1800);
+      } else if (info.zone === 'collar') {
+        setExpression('surprise', 'touch', 1600);
+      } else {
+        setExpression('smile', 'touch', 1800);
+      }
+    }
+
+    window.setTimeout(function () {
+      if (!activePointer) {
+        targetGazeX = 0;
+        targetGazeY = 0;
+      }
+    }, 900);
+  }
+
+  stage.addEventListener('pointerup', function (e) { onPointerFinish(e, false); });
+  stage.addEventListener('pointercancel', function (e) { onPointerFinish(e, true); });
+  window.addEventListener('blur', function () {
+    cancelTouchState();
+  });
+
+  function stepAnimation(now) {
+    rafId = 0;
+    if (document.hidden) return;
+
+    if (exprExpireAt > 0 && now >= exprExpireAt) {
+      setExpression('idle', 'idle', 0);
+    }
+
+    if (currentExpr === 'idle') {
+      if (!isBlinking && now >= nextBlinkAt) {
+        isBlinking = true;
+        blinkEndAt = now + 135;
+        applyFaceVisuals();
+      } else if (isBlinking && now >= blinkEndAt) {
+        isBlinking = false;
+        nextBlinkAt = now + 2800 + Math.random() * 2400;
+        applyFaceVisuals();
+      }
+    }
+
+    const breatheY = Math.sin(now * 0.0021) * 2.2;
+    bounceVel += (-bounceOffset * 0.18);
+    bounceVel *= 0.74;
+    bounceOffset += bounceVel;
+
+    gazeX += (targetGazeX - gazeX) * 0.16;
+    gazeY += (targetGazeY - gazeY) * 0.16;
+    tiltAngle += (targetTilt - tiltAngle) * 0.14;
+
+    bodyRig.setAttribute('transform', 'translate(0 ' + breatheY.toFixed(2) + ')');
+    headRig.setAttribute(
+      'transform',
+      'translate(' + (gazeX * 0.25).toFixed(2) + ' ' + bounceOffset.toFixed(2) + ') rotate(' + tiltAngle.toFixed(2) + ' 160 170)'
+    );
+
+    const pupilTf = 'translate(' + gazeX.toFixed(2) + ' ' + gazeY.toFixed(2) + ')';
+    for (let i = 0; i < pupilGroups.length; i += 1) {
+      pupilGroups[i].setAttribute('transform', pupilTf);
+    }
+
+    rafId = window.requestAnimationFrame(stepAnimation);
+  }
+
+  function startLoop() {
+    if (!rafId && !document.hidden) {
+      rafId = window.requestAnimationFrame(stepAnimation);
+    }
+  }
+
+  function stopLoop() {
+    if (rafId) {
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
+
+  function handleBackgroundTransition() {
+    lifecycleEpoch += 1;
+    pendingTicket = null;
+    activePointer = null;
+    if (currentExpr !== 'idle' || currentSource !== 'idle') {
+      setExpression('idle', 'idle', 0);
+    }
+    stopLoop();
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      handleBackgroundTransition();
+    } else {
+      startLoop();
+    }
+  });
+
+  window.addEventListener('pagehide', handleBackgroundTransition);
+
+  // Strict public portrait dialog interface — compatible with private full portrait contract.
+  window.miuin = Object.freeze({
+    dialog: Object.freeze({
+      begin: function begin() {
+        const token = {};
+        pendingTicket = {
+          token: token,
+          epoch: lifecycleEpoch,
+          visibleAtStart: !document.hidden,
+        };
+        return token;
+      },
+      play: function play(token, kind) {
+        const ticket = pendingTicket;
+        const matches = Boolean(ticket && token === ticket.token);
+        if (matches) {
+          pendingTicket = null;
+        }
+        if (VALID_DIALOG_KINDS.indexOf(kind) === -1) {
+          return false;
+        }
+        if (!matches || !ticket.visibleAtStart || document.hidden || ticket.epoch !== lifecycleEpoch) {
+          return false;
+        }
+        // Touch gestures always have priority over dialog reactions.
+        if (activePointer || currentSource === 'touch') {
+          return false;
+        }
+        setExpression(kind, 'dialog', 2200);
+        return true;
+      },
+      clear: function clear() {
+        clearDialogState();
+      },
+    }),
+  });
+
+  applyFaceVisuals();
+  startLoop();
+})();
+</script>
+</body>
+</html>
