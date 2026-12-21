@@ -174,6 +174,7 @@ public class MainActivity extends Activity {
     private SandboxClient sandboxClient;
     private volatile RuntimeClient runtimeClient;
     private ToolRequestController toolController;
+    private volatile WebTools webTools;
     private volatile String activeModelId = null;
     private volatile ModelClient.CancelToken activeModelToken = null;
 
@@ -224,6 +225,14 @@ public class MainActivity extends Activity {
         WebView.setWebContentsDebuggingEnabled(false);
         sandboxClient = new SandboxClient(getApplicationContext());
         runtimeClient = new RuntimeClient(getApplicationContext());
+        webTools = new WebTools(this, runtimeClient, new WebTools.Callback() {
+            @Override public void success(String id, String jsonObject) {
+                mainHandler.post(() -> new AndroidToolHost().deliverSuccess(id, jsonObject));
+            }
+            @Override public void error(String id, String safeMessage) {
+                mainHandler.post(() -> deliverErrorResult(id, safeMessage));
+            }
+        });
         toolController = new ToolRequestController(
                 new AndroidToolHost(),
                 new AndroidWorkspaceTransport(),
@@ -282,6 +291,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (webTools != null) webTools.pause();
         isForeground = false;
         if (toolController != null) {
             toolController.onActivityPaused();
@@ -316,6 +326,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (webTools != null) {
+            webTools.close();
+            webTools = null;
+        }
         destroyed = true;
         isForeground = false;
         pendingWebViewRecreate = false;
@@ -460,6 +474,7 @@ public class MainActivity extends Activity {
     }
 
     private void resetToolSession() {
+        if (webTools != null) webTools.pause();
         policySettingsOpen = false;
         deferredImport = null;
         if (toolController != null) {
@@ -755,7 +770,81 @@ public class MainActivity extends Activity {
     // window.MiuinHost JS Bridge (5 async void String-only methods)
     // -------------------------------------------------------------------------
 
+    void evaluateWebSettingsChange() {
+        if (!destroyed && webView != null) {
+            webView.evaluateJavascript("if(typeof window.onMiuinHostResume==='function')window.onMiuinHostResume()", null);
+        }
+    }
+
+    private void preferencesIO(final String id, final String json, final boolean save) {
+        if (!isValidId(id) || !id.startsWith("prefs-") || destroyed) return;
+        historyExecutor.execute(() -> {
+            try {
+                String value;
+                if (save) {
+                    HistoryStore.PREFERENCES.write(this, json);
+                    value = "true";
+                } else {
+                    value = MiniJson.quote(HistoryStore.PREFERENCES.read(this));
+                }
+                final String payload = value;
+                mainHandler.post(() -> new AndroidToolHost().deliverSuccess(id, payload));
+            } catch (Exception e) {
+                mainHandler.post(() -> deliverErrorResult(id, save ? "保存助手设置失败。" : "读取助手设置失败。"));
+            }
+        });
+    }
+
     private final class MiuinHostBridge {
+        @JavascriptInterface public void preferencesLoad(String id) {
+            preferencesIO(id, null, false);
+        }
+
+        @JavascriptInterface public void preferencesSave(String id, String json) {
+            preferencesIO(id, json, true);
+        }
+
+        @JavascriptInterface public boolean webEnabled() {
+            WebTools tools = webTools;
+            return tools != null && tools.enabled();
+        }
+
+        @JavascriptInterface public void openWebSettings() {
+            mainHandler.post(() -> {
+                if (webTools != null && new AndroidToolHost().isForegroundForNewApproval()) {
+                    webTools.settings();
+                }
+            });
+        }
+
+        @JavascriptInterface public void openSource(String url) {
+            if (url == null || url.length() > 4096) return;
+            mainHandler.post(() -> {
+                if (!new AndroidToolHost().isForegroundForNewApproval()) return;
+                try {
+                    java.net.URI uri = new java.net.URI(url);
+                    if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
+                            || uri.getRawUserInfo() != null) return;
+                    String target = uri.toASCIIString();
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                            .setTitle("在外部浏览器打开来源？")
+                            .setMessage(target)
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("打开", (dialog, which) -> {
+                                if (!isForeground || destroyed) return;
+                                try {
+                                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(target))
+                                            .addCategory(Intent.CATEGORY_BROWSABLE));
+                                } catch (RuntimeException e) {
+                                    notifyHostNotice("无法打开来源链接。");
+                                }
+                            }).show();
+                } catch (java.net.URISyntaxException ignored) {
+                    notifyHostNotice("来源链接无效。");
+                }
+            });
+        }
+
 
         @JavascriptInterface
         public void run(final String id, final String code, final String inputJson) {
@@ -850,6 +939,18 @@ public class MainActivity extends Activity {
                         deliverErrorResult(id, "工具权限模块尚未就绪，请稍后重试。");
                         return;
                     }
+                    if ("web_search".equals(tool) || "web_fetch".equals(tool)
+                            || "download_file".equals(tool)) {
+                        if (!ToolCatalog.isValidToolId(id) || !ToolCatalog.isValidSessionId(sessionId)
+                                || argsJson == null || exceedsUtf8Bytes(argsJson, 16384)
+                                || webTools == null || !new AndroidToolHost().isForegroundForNewApproval()) {
+                            deliverErrorResult(id, "联网工具请求无效或当前不可用。");
+                            return;
+                        }
+                        webTools.request(id, sessionId, tool, argsJson);
+                        return;
+                    }
+                    if (ToolCatalog.SESSION_CHANGED.equals(tool) && webTools != null) webTools.pause();
                     controller.handleToolRequest(id, sessionId, tool, argsJson);
                 }
             });
@@ -870,6 +971,7 @@ public class MainActivity extends Activity {
                             || LinuxApprovalPolicy.isValidLinuxId(id)) {
                         ToolRequestController controller = toolController;
                         if (controller != null) {
+                            if (webTools != null) webTools.cancel(id);
                             controller.handleCancel(id);
                         }
                         return;
@@ -1048,6 +1150,37 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void modelAsk(final String id, final String requestJson) {
+            submitModel(id, requestJson, null);
+        }
+
+        @JavascriptInterface
+        public void summaryAsk(final String id, final String requestJson) {
+            mainHandler.post(() -> {
+                if (!isValidId(id) || !id.startsWith("model-")) return;
+                if (!new AndroidToolHost().isForegroundForNewApproval()) {
+                    deliverModelError(id, "请返回前台后再尝试。");
+                    return;
+                }
+                ModelConfigStore.Config cfg = ModelConfigStore.summaryConfig(MainActivity.this);
+                if (cfg == null) cfg = ModelConfigStore.load(MainActivity.this);
+                final ModelConfigStore.Config chosen = cfg;
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle("生成模型摘要？")
+                        .setMessage("将向 " + chosen.baseUrl + " 的 " + chosen.model
+                                + " 发送所选对话，可能产生费用。")
+                        .setPositiveButton("发送", (dialog, which) -> {
+                            if (!isForeground || destroyed) {
+                                deliverModelError(id, "已取消摘要。");
+                                return;
+                            }
+                            submitModel(id, requestJson, chosen);
+                        })
+                        .setNegativeButton("取消", (dialog, which) -> deliverModelError(id, "已取消摘要。"))
+                        .setOnCancelListener(dialog -> deliverModelError(id, "已取消摘要。")).show();
+            });
+        }
+
+        private void submitModel(final String id, final String requestJson, final ModelConfigStore.Config summary) {
             if (!isValidId(id) || !id.startsWith("model-")) {
                 return;
             }
@@ -1079,18 +1212,21 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                             try {
-                                ModelConfigStore.Config cfg = ModelConfigStore.load(MainActivity.this);
-                                String apiKey = ModelConfigStore.readApiKey(MainActivity.this);
+                                ModelConfigStore.Config cfg = summary != null ? summary : ModelConfigStore.load(MainActivity.this);
+                                String apiKey = cfg.enabled ? ModelConfigStore.keyFor(MainActivity.this, cfg) : null;
                                 if (apiKey == null || apiKey.isEmpty()) {
                                     deliverModelError(id, "读取已保存的 API Key 失败，请在设置中重新保存。");
                                     return;
                                 }
-                                ModelClient.Config mc = new ModelClient.Config(
-                                        cfg.baseUrl, cfg.model, cfg.maxTokens);
+                                ModelClient.Config mc = ModelConfigStore.clientConfig(cfg);
                                 ModelClient client = new ModelClient();
                                 ModelClient.Response resp = client.request(
                                         mc, requestJson, apiKey,
                                         new ModelClient.Listener() {
+                                            @Override
+                                            public void onReasoning(String text) {
+                                                deliverModelEvent(id, "{\"type\":\"reasoning\",\"text\":" + MiniJson.quote(text) + "}");
+                                            }
                                             @Override
                                             public void onDelta(String text) {
                                                 deliverModelEvent(id,
@@ -1099,6 +1235,7 @@ public class MainActivity extends Activity {
                                             }
                                         },
                                         token);
+                                ProfileStore.account(MainActivity.this, cfg.profile, resp);
                                 deliverModelEvent(id,
                                         "{\"type\":\"done\",\"response\":" + resp.toJsJson() + "}");
                             } catch (ModelClient.CancelledException e) {

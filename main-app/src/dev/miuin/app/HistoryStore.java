@@ -45,6 +45,8 @@ final class HistoryStore {
     private static final HistoryStore HISTORY = new HistoryStore(FILE_NAME, KEY_ALIAS);
     static final HistoryStore PREFERENCES =
             new HistoryStore("miuin-preferences.bin", "miuin_preferences_key_v1");
+    static final HistoryStore SEARCH =
+            new HistoryStore("miuin-search.bin", "miuin_search_key_v1");
     private final String fileName;
     private final String alias;
     // Ciphertext (<= 2 MiB + 16 B tag) base64-expanded plus IV; 3 MiB is a safe upper bound.
