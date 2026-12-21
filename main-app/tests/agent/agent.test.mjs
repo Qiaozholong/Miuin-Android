@@ -358,7 +358,7 @@ export async function runAgentTests() {
 
     // Invalid file shape & empty text
     assert.equal((await agent.send('   ', null)).status, 'error');
-    assert.equal((await agent.send('a'.repeat(2001), null)).status, 'error');
+    assert.equal((await agent.send('a'.repeat(LIMITS.MAX_MESSAGE_LENGTH + 1), null)).status, 'error');
     assert.equal((await agent.send('汇总 CSV', { name: 'bad.csv', text: 123 })).status, 'error');
 
     // Recover cleanly on retry

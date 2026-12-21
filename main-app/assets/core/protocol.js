@@ -88,6 +88,35 @@ export function deepClone(value, seen = new WeakMap()) {
 }
 
 /**
+ * Pure-JS UTF-8 byte counter (handles surrogate pairs; zero runtime dependencies).
+ * @param {string} str
+ * @returns {number}
+ */
+export function utf8ByteLength(str) {
+  const text = String(str);
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+/**
  * Creates a compact, structured error object without stack traces.
  * @param {string} code
  * @param {string} message
@@ -100,8 +129,47 @@ export function createError(code, message) {
   };
 }
 
+const SAFE_MESSAGE_SECRET_RE =
+  /sk-[A-Za-z0-9_-]{4,}|Bearer\s+\S|Authorization\s*[:=]|api[_-]?key\s*[:=]|https?:\/\/|\{[^{}]*\}|`/i;
+
+function hasSuspiciousMessageToken(text) {
+  const tokens = text.match(/[A-Za-z][A-Za-z0-9_-]*/g) || [];
+  for (const token of tokens) {
+    if (token.length > 32) return true;
+    if (token.length >= 8 && (/[0-9]/.test(token) || /^[A-Z_-]+$/.test(token))) return true;
+    if (token.length >= 12 && token.split('_').length >= 3) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns a trimmed single-line safe Chinese message (no secrets/URLs/JSON/control chars).
+ * @param {unknown} text
+ * @returns {string}
+ */
+export function sanitizeSafeMessageText(text) {
+  if (typeof text !== 'string') return '';
+  const s = text.trim();
+  if (!s || s.length > 300) return '';
+  if (/[\u0000-\u001F\u007F\u2028\u2029]/.test(s)) return '';
+  if (SAFE_MESSAGE_SECRET_RE.test(s)) return '';
+  if (hasSuspiciousMessageToken(s)) return '';
+  if (!/[\u4e00-\u9fff]/.test(s)) return '';
+  return s;
+}
+
 // Exceptions and hook output are untrusted, including the first line.
-export function sanitizeErrorMessage(_err, fallback = 'Operation failed') {
+// Only explicitly trusted controlled errors (`safeText`) or validated safe strings are kept.
+export function sanitizeErrorMessage(err, fallback = 'Operation failed') {
+  if (typeof err === 'string') {
+    const safe = sanitizeSafeMessageText(err);
+    if (safe) return safe;
+    return fallback;
+  }
+  if (err && typeof err === 'object' && typeof err.safeText === 'string') {
+    const safe = sanitizeSafeMessageText(err.safeText);
+    if (safe) return safe;
+  }
   return fallback;
 }
 

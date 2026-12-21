@@ -495,6 +495,7 @@ export async function runModelTests() {
     const overEvents = [];
     const overAgent = createAgent({
       run: sandbox.run,
+      maxToolCalls: 3,
       linux: async (...args) => {
         overCalls.push(args);
         return 'ok\n[exit code: 0]';
@@ -512,7 +513,7 @@ export async function runModelTests() {
     const overRes = await overAgent.send('执行四条命令');
     assert.equal(overRes.status, 'error');
     assert.match(overRes.text, new RegExp(`${LIMITS.MAX_LINUX_CALLS_PER_TURN}|上限`));
-    assert.equal(overCalls.length, LIMITS.MAX_LINUX_CALLS_PER_TURN);
+    assert.equal(overCalls.length, 3);
     assert.deepEqual(overCalls, [['echo a'], ['echo b'], ['echo c']]);
     assert.equal(overModelCalls, 4);
     assert.equal(JSON.stringify(overEvents).includes('echo d'), false);

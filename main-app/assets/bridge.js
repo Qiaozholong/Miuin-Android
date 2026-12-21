@@ -24,6 +24,8 @@ const TRUNCATED_TAIL_PREFIX = '[输出已截断，仅保留尾部]\n';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: false });
+const TOOL_SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
+const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 
 /** @type {Map<string, { kind: 'run'|'linux'|'pick'|'save'|'status'|'model', resolve: Function, reject: Function, onEvent?: Function }>} */
 const pending = new Map();
@@ -61,6 +63,15 @@ export function isRuntimeStatusAvailable() {
 export function isModelBridgeAvailable() {
   const host = typeof window !== 'undefined' ? window.MiuinHost : null;
   return Boolean(host && typeof host.modelAsk === 'function');
+}
+
+export function isToolRequestAvailable() {
+  const host = typeof window !== 'undefined' ? window.MiuinHost : null;
+  return Boolean(host && typeof host.toolRequest === 'function');
+}
+
+export function isToolAvailable() {
+  return isToolRequestAvailable();
 }
 
 function makeBridgeError(message, code) {
@@ -104,6 +115,8 @@ function getHostMethod(name) {
     const msg =
       name === 'linux'
         ? '当前未连接到支持 Linux 的 Android 宿主环境，无法执行 Linux 命令。'
+        : name === 'toolRequest'
+          ? '当前未连接到 Android 宿主环境，无法调用工具。'
         : '当前未连接到 Android 宿主环境，无法执行本地沙盒或文件操作。';
     throw makeBridgeError(msg, 'HOST_UNAVAILABLE');
   }
@@ -213,6 +226,15 @@ function handleHostResult(id, result) {
       entry.resolve(capUtf8Tail(result.value, LIMITS.LINUX_OUTPUT_BYTES));
       return;
     }
+    if (entry.kind === 'tool') {
+      const val = result.value;
+      if (!val || typeof val !== 'object' || Array.isArray(val)) {
+        entry.reject(new Error('宿主返回的工具结果格式无效。'));
+        return;
+      }
+      entry.resolve(val);
+      return;
+    }
     entry.resolve(result.value);
     return;
   }
@@ -220,7 +242,9 @@ function handleHostResult(id, result) {
   const fallback =
     entry.kind === 'linux'
       ? 'Linux 命令未完成，请稍后重试。'
-      : '宿主操作未完成，请稍后重试。';
+      : entry.kind === 'tool'
+        ? '工具调用未完成，请稍后重试。'
+        : '宿主操作未完成，请稍后重试。';
   const msg =
     typeof result.error === 'string' && result.error.trim().length > 0
       ? result.error.trim()
@@ -431,7 +455,7 @@ export async function cancel(targetId) {
     }
   } else {
     for (const [id, entry] of pending.entries()) {
-      if (entry.kind === 'run' || entry.kind === 'linux' || entry.kind === 'model') {
+      if (entry.kind === 'run' || entry.kind === 'linux' || entry.kind === 'model' || entry.kind === 'tool') {
         idsToCancel.push(id);
       }
     }
@@ -458,7 +482,9 @@ export async function cancel(targetId) {
           ? '已取消本次 Linux 命令。'
           : entry.kind === 'model'
             ? '已取消本次模型请求。'
-            : '已取消本次运行。';
+            : entry.kind === 'tool'
+              ? '已取消本次工具调用。'
+              : '已取消本次运行。';
       entry.reject(makeCancelledError(msg));
     }
   }
@@ -485,10 +511,20 @@ export function getPendingLinuxCount() {
   return count;
 }
 
+export function getPendingToolCount() {
+  let count = 0;
+  for (const entry of pending.values()) {
+    if (entry.kind === 'tool') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export function getPendingCount() {
   let count = 0;
   for (const entry of pending.values()) {
-    if (entry.kind === 'run' || entry.kind === 'linux' || entry.kind === 'model') {
+    if (entry.kind === 'run' || entry.kind === 'linux' || entry.kind === 'model' || entry.kind === 'tool') {
       count += 1;
     }
   }
@@ -599,4 +635,77 @@ export async function askModel(messages, tools, onEvent) {
       reject(new Error('调用原生模型服务失败，请重试。'));
     }
   });
+}
+
+/**
+ * Generates a validated `tool-` request ID (<= 64 chars, [A-Za-z0-9_-]).
+ * @returns {string}
+ */
+export function createToolCallId() {
+  return createRequestId('tool', '-');
+}
+
+/**
+ * Route a named tool call to the native host: MiuinHost.toolRequest(id, sessionId, tool, argsJson).
+ * Resolves with the native success JSON object value; rejects with safe errors, never retries.
+ * @param {string} sessionId 1..96 chars [A-Za-z0-9_-]
+ * @param {string} tool tool name
+ * @param {string} argsJson JSON object string
+ * @param {string} [requestId] Optional pre-generated tool- ID
+ * @returns {Promise<object>}
+ */
+export async function toolCall(sessionId, tool, argsJson, requestId) {
+  if (typeof sessionId !== 'string' || !TOOL_SESSION_ID_PATTERN.test(sessionId)) {
+    throw makeBridgeError('会话编号无效。', 'INVALID_SESSION');
+  }
+  if (typeof tool !== 'string' || !TOOL_NAME_PATTERN.test(tool)) {
+    throw makeBridgeError('工具名称无效。', 'INVALID_TOOL');
+  }
+  if (typeof argsJson !== 'string') {
+    throw makeBridgeError('工具参数格式无效。', 'INVALID_ARGS');
+  }
+  const id = requestId === undefined ? createToolCallId() : requestId;
+  if (typeof id !== 'string' || !ID_PATTERN.test(id) || !id.startsWith('tool-')) {
+    throw makeBridgeError('内部请求编号生成失败。', 'INTERNAL_ERROR');
+  }
+  if (pending.has(id)) {
+    throw makeBridgeError('内部请求编号重复。', 'INTERNAL_ERROR');
+  }
+  const host = getHostMethod('toolRequest');
+  installCallbackReceiver();
+  return new Promise((resolve, reject) => {
+    pending.set(id, { kind: 'tool', resolve, reject });
+    try {
+      host.toolRequest(id, sessionId, tool, argsJson);
+    } catch (_) {
+      pending.delete(id);
+      reject(new Error('调用宿主工具服务失败，请重试。'));
+    }
+  });
+}
+
+/**
+ * Cancel a pending tool request by ID (synchronous).
+ * @param {string} requestId
+ * @returns {boolean} true if a pending tool request was cancelled
+ */
+export function cancelToolCall(requestId) {
+  if (typeof requestId !== 'string' || !ID_PATTERN.test(requestId)) {
+    return false;
+  }
+  const entry = pending.get(requestId);
+  if (!entry || entry.kind !== 'tool') {
+    return false;
+  }
+  pending.delete(requestId);
+  const host = typeof window !== 'undefined' ? window.MiuinHost : null;
+  if (host && typeof host.cancel === 'function') {
+    try {
+      host.cancel(requestId);
+    } catch (_) {
+      // Best-effort native cancellation; still reject local promise cleanly.
+    }
+  }
+  entry.reject(makeCancelledError('已取消本次工具调用。'));
+  return true;
 }

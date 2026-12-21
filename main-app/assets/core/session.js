@@ -90,9 +90,10 @@ export function createSession(options) {
    * Sends a user message and executes the model/tool loop until completion or error.
    * Only commits the turn to history if status === 'ok'.
    * @param {string} input
+   * @param {{ maxModelCalls?: number, maxToolCallsPerBatch?: number }} [runtimeLimits] Optional lower per-turn caps
    * @returns {Promise<{ status: string, text: string, usage: object, error?: { code: string, message: string } }>}
    */
-  async function send(input) {
+  async function send(input, runtimeLimits) {
     if (running) {
       return {
         status: STATUS.BUSY,
@@ -120,6 +121,28 @@ export function createSession(options) {
     running = true;
 
     try {
+      let effectiveMaxModelCalls = maxModelCalls;
+      let effectiveMaxToolCallsPerBatch = maxToolCallsPerBatch;
+      if (isPlainObject(runtimeLimits)) {
+        if (runtimeLimits.maxModelCalls !== undefined) {
+          if (!Number.isInteger(runtimeLimits.maxModelCalls) || runtimeLimits.maxModelCalls < 1) {
+            throw new RangeError('"maxModelCalls" override must be a positive integer');
+          }
+          effectiveMaxModelCalls = Math.min(maxModelCalls, runtimeLimits.maxModelCalls);
+        }
+        if (runtimeLimits.maxToolCallsPerBatch !== undefined) {
+          if (
+            !Number.isInteger(runtimeLimits.maxToolCallsPerBatch) ||
+            runtimeLimits.maxToolCallsPerBatch < 1
+          ) {
+            throw new RangeError('"maxToolCallsPerBatch" override must be a positive integer');
+          }
+          effectiveMaxToolCallsPerBatch = Math.min(
+            maxToolCallsPerBatch,
+            runtimeLimits.maxToolCallsPerBatch
+          );
+        }
+      }
       const outcome = await runConversationTurn({
         system,
         committedTurns: turns,
@@ -128,8 +151,8 @@ export function createSession(options) {
         registry,
         beforeTool,
         afterTool,
-        maxModelCalls,
-        maxToolCallsPerBatch
+        maxModelCalls: effectiveMaxModelCalls,
+        maxToolCallsPerBatch: effectiveMaxToolCallsPerBatch
       });
 
       if (outcome.usage.modelCalls > 0) {
