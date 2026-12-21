@@ -157,6 +157,7 @@ public class MainActivity extends Activity {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService historyExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService linuxExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService modelExecutor = Executors.newSingleThreadExecutor();
     private final Object modelLock = new Object();
@@ -299,6 +300,7 @@ public class MainActivity extends Activity {
 
         mainHandler.removeCallbacksAndMessages(null);
         ioExecutor.shutdownNow();
+        historyExecutor.shutdownNow();
         linuxExecutor.shutdownNow();
         ModelClient.CancelToken token = activeModelToken;
         if (token != null) {
@@ -1073,6 +1075,66 @@ public class MainActivity extends Activity {
                 }
             });
         }
+
+        @JavascriptInterface
+        public void historyLoad(final String id) {
+            if (!HistoryCodec.isValidId(id)) {
+                return;
+            }
+            historyExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed) {
+                        return;
+                    }
+                    try {
+                        String value = HistoryStore.load(MainActivity.this);
+                        JSONObject result = new JSONObject();
+                        result.put("ok", true);
+                        result.put("value", value == null ? "" : value);
+                        deliverHistoryResult(id, result.toString());
+                    } catch (Throwable t) {
+                        deliverHistoryResult(id, buildErrorResultJson("读取历史记录失败，请重试。"));
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void historySave(final String id, final String jsonString) {
+            if (!HistoryCodec.isValidId(id)) {
+                return;
+            }
+            if (jsonString == null || jsonString.isEmpty()) {
+                deliverHistoryResult(id, buildErrorResultJson("历史记录内容不能为空。"));
+                return;
+            }
+            try {
+                HistoryCodec.validate(jsonString);
+            } catch (IllegalArgumentException e) {
+                String message = e.getMessage() == null || e.getMessage().trim().isEmpty()
+                        ? "历史记录格式无效。" : e.getMessage();
+                deliverHistoryResult(id, buildErrorResultJson(message));
+                return;
+            }
+            historyExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed) {
+                        return;
+                    }
+                    try {
+                        HistoryStore.save(MainActivity.this, jsonString);
+                        JSONObject result = new JSONObject();
+                        result.put("ok", true);
+                        result.put("value", true);
+                        deliverHistoryResult(id, result.toString());
+                    } catch (Throwable t) {
+                        deliverHistoryResult(id, buildErrorResultJson("保存历史记录失败，请重试。"));
+                    }
+                }
+            });
+        }
     }
 
     private void cancelModelInternal(String id) {
@@ -1106,6 +1168,26 @@ public class MainActivity extends Activity {
                         + "window.onMiuinModelEvent("
                         + escapeJsString(id) + ",JSON.parse(" + escapeJsString(eventJson)
                         + "));}})();";
+                try {
+                    webView.evaluateJavascript(script, null);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    private void deliverHistoryResult(final String id, final String resultJson) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed || webView == null || !HistoryCodec.isValidId(id)
+                        || resultJson == null) {
+                    return;
+                }
+                String script = buildHistoryCallbackScript(id, resultJson);
+                if (script == null) {
+                    return;
+                }
                 try {
                     webView.evaluateJavascript(script, null);
                 } catch (Throwable ignored) {
@@ -1859,6 +1941,18 @@ public class MainActivity extends Activity {
         }
         return "(function(){if(typeof window.onMiuinResult==='function'){"
                 + "window.onMiuinResult("
+                + escapeJsString(id)
+                + ",JSON.parse("
+                + escapeJsString(validatedResultJson)
+                + "));}})();";
+    }
+
+    static String buildHistoryCallbackScript(String id, String validatedResultJson) {
+        if (!HistoryCodec.isValidId(id) || validatedResultJson == null) {
+            return null;
+        }
+        return "(function(){if(typeof window.onMiuinHistory==='function'){"
+                + "window.onMiuinHistory("
                 + escapeJsString(id)
                 + ",JSON.parse("
                 + escapeJsString(validatedResultJson)

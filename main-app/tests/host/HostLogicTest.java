@@ -159,6 +159,181 @@ public class HostLogicTest {
         assertTrue("callback has no raw script close", !script.contains("</script>"));
         assertEquals("callback rejects bad id", null, MainActivity.buildCallbackScript("bad id!", "{}"));
 
+        // 9. Provider presets and strict endpoint policy
+        assertEquals("deepseek preset base", "https://api.deepseek.com", ModelPresets.DEEPSEEK_BASE_URL);
+        assertEquals("deepseek preset model", "deepseek-flash", ModelPresets.DEEPSEEK_MODEL);
+        assertEquals("openai preset base", "https://api.openai.com/v1", ModelPresets.OPENAI_BASE_URL);
+        assertEquals("deepseek normalized", ModelPresets.DEEPSEEK_BASE_URL,
+                ModelEndpoint.normalizeBaseUrl(ModelPresets.DEEPSEEK_BASE_URL));
+        assertEquals("openai normalized", ModelPresets.OPENAI_BASE_URL,
+                ModelEndpoint.normalizeBaseUrl(ModelPresets.OPENAI_BASE_URL));
+        assertEquals("deepseek endpoint", "https://api.deepseek.com/chat/completions",
+                ModelEndpoint.buildChatCompletionsUrl(ModelPresets.DEEPSEEK_BASE_URL));
+        assertEquals("openai endpoint", "https://api.openai.com/v1/chat/completions",
+                ModelEndpoint.buildChatCompletionsUrl(ModelPresets.OPENAI_BASE_URL));
+        assertTrue("deepseek model valid", ModelEndpoint.isValidModelName(ModelPresets.DEEPSEEK_MODEL));
+        assertTrue("openai model valid", ModelEndpoint.isValidModelName(ModelPresets.OPENAI_MODEL));
+
+        // 10. Saved key endpoint-change confirmation policy
+        assertTrue("no saved key no confirmation",
+                !ModelConfigPolicy.needsEndpointKeyConfirmation(
+                        "https://api.deepseek.com", false, "https://evil.example/v1", ""));
+        assertTrue("new key entered no confirmation",
+                !ModelConfigPolicy.needsEndpointKeyConfirmation(
+                        "https://api.deepseek.com", true, "https://api.openai.com/v1", "sk-new"));
+        assertTrue("same endpoint (whitespace/slash) no confirmation",
+                !ModelConfigPolicy.needsEndpointKeyConfirmation(
+                        "https://api.deepseek.com", true, "  https://api.deepseek.com/ ", ""));
+        assertTrue("changed endpoint requires confirmation",
+                ModelConfigPolicy.needsEndpointKeyConfirmation(
+                        "https://api.deepseek.com", true, "https://api.openai.com/v1", ""));
+        assertTrue("blank entered key requires confirmation",
+                ModelConfigPolicy.needsEndpointKeyConfirmation(
+                        "https://api.deepseek.com", true, "https://api.openai.com/v1", "   "));
+        assertTrue("empty saved endpoint requires confirmation",
+                ModelConfigPolicy.needsEndpointKeyConfirmation("", true, "https://api.deepseek.com", ""));
+        assertTrue("empty candidate endpoint no confirmation",
+                !ModelConfigPolicy.needsEndpointKeyConfirmation(
+                        "https://api.deepseek.com", true, "", ""));
+        assertTrue("invalid candidate deferred to store validation",
+                !ModelConfigPolicy.needsEndpointKeyConfirmation(
+                        "https://api.deepseek.com", true, "http://insecure.example/v1", ""));
+        assertTrue("endpointsDiffer same false",
+                !ModelConfigPolicy.endpointsDiffer("https://api.deepseek.com/", "https://api.deepseek.com"));
+        assertTrue("endpointsDiffer host true",
+                ModelConfigPolicy.endpointsDiffer("https://api.deepseek.com", "https://api.openai.com/v1"));
+
+        // 11. Existing model key alias preserved; dedicated history alias separate
+        assertEquals("model key alias preserved", "miuin_model_key_v1", ModelConfigStore.KEY_ALIAS);
+        assertEquals("history key alias dedicated", "miuin_history_key_v1", HistoryStore.KEY_ALIAS);
+        assertTrue("keystore aliases distinct",
+                !ModelConfigStore.KEY_ALIAS.equals(HistoryStore.KEY_ALIAS));
+
+        // 12. History bridge ID validation
+        assertTrue("valid history id", HistoryCodec.isValidId("history-1"));
+        assertTrue("valid history id with hyphen/alnum", HistoryCodec.isValidId("history-Ab-12"));
+        assertTrue("valid 64-char history id", HistoryCodec.isValidId("history-" + rep("a", 56)));
+        assertTrue("reject 65-char history id", !HistoryCodec.isValidId("history-" + rep("a", 57)));
+        assertTrue("reject missing prefix", !HistoryCodec.isValidId("run-1"));
+        assertTrue("reject bare prefix", !HistoryCodec.isValidId("history-"));
+        assertTrue("reject underscore in history id", !HistoryCodec.isValidId("history-a_b"));
+        assertTrue("reject space in history id", !HistoryCodec.isValidId("history-a b"));
+        assertTrue("reject null history id", !HistoryCodec.isValidId(null));
+
+        // 13. History JSON bounds and structural validation
+        String validHistory = "{\"version\":1,\"activeId\":\"s1\",\"sessions\":[{\"id\":\"s1\","
+                + "\"title\":\"测试\",\"updatedAt\":1700000000000,\"messages\":["
+                + "{\"role\":\"user\",\"text\":\"你好\"},"
+                + "{\"role\":\"assistant\",\"text\":\"世界\"}]}]}";
+        expectHistoryValid("valid synthetic history", validHistory);
+        String extraFieldsHistory = "{\"version\":1,\"activeId\":\"s1\",\"theme\":\"dark\","
+                + "\"sessions\":[{\"id\":\"s1\",\"title\":\"t\",\"updatedAt\":1,\"pinned\":true,"
+                + "\"messages\":[{\"role\":\"user\",\"text\":\"hi\",\"ts\":1}]}]}";
+        expectHistoryValid("unknown extra fields tolerated", extraFieldsHistory);
+        String emptyHistory = "{\"version\":1,\"activeId\":\"\",\"sessions\":[]}";
+        expectHistoryValid("empty history state", emptyHistory);
+
+        StringBuilder messages100 = new StringBuilder();
+        for (int i = 0; i < 100; i++) {
+            if (i > 0) messages100.append(',');
+            messages100.append("{\"role\":\"user\",\"text\":\"m\"}");
+        }
+        String history100 = "{\"version\":1,\"activeId\":\"s\",\"sessions\":[{\"id\":\"s\","
+                + "\"title\":\"t\",\"updatedAt\":1,\"messages\":[" + messages100 + "]}]}";
+        expectHistoryValid("100 messages accepted", history100);
+        String history101 = history100.replace("{\"role\":\"user\",\"text\":\"m\"}]",
+                "{\"role\":\"user\",\"text\":\"m\"},{\"role\":\"user\",\"text\":\"m\"}]");
+        expectHistoryInvalid("101 messages rejected", history101);
+
+        StringBuilder sessions30 = new StringBuilder();
+        for (int i = 0; i < 30; i++) {
+            if (i > 0) sessions30.append(',');
+            sessions30.append("{\"id\":\"s").append(i)
+                    .append("\",\"title\":\"t\",\"updatedAt\":1,\"messages\":[]}");
+        }
+        String history30 = "{\"version\":1,\"activeId\":\"s0\",\"sessions\":[" + sessions30 + "]}";
+        expectHistoryValid("30 sessions accepted", history30);
+        StringBuilder sessions31 = new StringBuilder(sessions30);
+        sessions31.append(",{\"id\":\"s30\",\"title\":\"t\",\"updatedAt\":1,\"messages\":[]}");
+        String history31 = "{\"version\":1,\"activeId\":\"s0\",\"sessions\":[" + sessions31 + "]}";
+        expectHistoryInvalid("31 sessions rejected", history31);
+
+        StringBuilder big = new StringBuilder(
+                "{\"version\":1,\"activeId\":\"s\",\"sessions\":[{\"id\":\"s\",\"title\":\"t\","
+                        + "\"updatedAt\":1,\"messages\":[{\"role\":\"user\",\"text\":\"");
+        while (big.length() < HistoryCodec.MAX_JSON_BYTES + 10) {
+            big.append(rep("a", 4096));
+        }
+        big.append("\"}]}]}");
+        expectHistoryInvalid("oversized > 2 MiB JSON rejected", big.toString());
+
+        StringBuilder cjkBig = new StringBuilder(
+                "{\"version\":1,\"activeId\":\"s\",\"sessions\":[{\"id\":\"s\",\"title\":\"t\","
+                        + "\"updatedAt\":1,\"messages\":[{\"role\":\"user\",\"text\":\"");
+        for (int i = 0; i < 700000; i++) {
+            cjkBig.append('中');
+        }
+        cjkBig.append("\"}]}]}");
+        expectHistoryInvalid("oversized > 2 MiB UTF-8 bytes rejected", cjkBig.toString());
+
+        expectHistoryInvalid("null JSON rejected", null);
+        expectHistoryInvalid("empty JSON rejected", "");
+        expectHistoryInvalid("malformed JSON rejected", "{not json");
+        expectHistoryInvalid("array root rejected", "[]");
+        expectHistoryInvalid("wrong version rejected",
+                validHistory.replace("\"version\":1", "\"version\":2"));
+        expectHistoryInvalid("missing activeId rejected",
+                "{\"version\":1,\"sessions\":[]}");
+        expectHistoryInvalid("numeric activeId rejected",
+                validHistory.replace("\"activeId\":\"s1\"", "\"activeId\":1"));
+        expectHistoryInvalid("missing sessions rejected",
+                "{\"version\":1,\"activeId\":\"\"}");
+        expectHistoryInvalid("non-list sessions rejected",
+                "{\"version\":1,\"activeId\":\"\",\"sessions\":{}}");
+        expectHistoryInvalid("empty session id rejected",
+                validHistory.replace("\"id\":\"s1\"", "\"id\":\"\""));
+        expectHistoryInvalid("numeric title rejected",
+                validHistory.replace("\"title\":\"测试\"", "\"title\":1"));
+        expectHistoryInvalid("string updatedAt rejected",
+                validHistory.replace("\"updatedAt\":1700000000000", "\"updatedAt\":\"yesterday\""));
+        expectHistoryInvalid("system role rejected",
+                validHistory.replace("{\"role\":\"user\",\"text\":\"你好\"}",
+                        "{\"role\":\"system\",\"text\":\"sys\"}"));
+        expectHistoryInvalid("tool role rejected",
+                validHistory.replace("{\"role\":\"assistant\",\"text\":\"世界\"}",
+                        "{\"role\":\"tool\",\"text\":\"x\"}"));
+        expectHistoryInvalid("non-string message text rejected",
+                validHistory.replace("{\"role\":\"user\",\"text\":\"你好\"}",
+                        "{\"role\":\"user\",\"text\":42}"));
+
+        // 14. History callback script safety
+        String historyScript = MainActivity.buildHistoryCallbackScript(
+                "history-1", "{\"ok\":true,\"value\":\"\"}");
+        assertTrue("history callback wraps JSON.parse",
+                historyScript.contains("window.onMiuinHistory(\"history-1\",JSON.parse("));
+        assertTrue("history callback has no raw script close", !historyScript.contains("</script>"));
+        assertEquals("history callback rejects bad id", null,
+                MainActivity.buildHistoryCallbackScript("history-bad_id", "{}"));
+
         System.out.println("HostLogicTest PASSED: " + passed + " assertions.");
+    }
+
+    private static void expectHistoryValid(String name, String json) {
+        try {
+            HistoryCodec.validate(json);
+            passed++;
+        } catch (RuntimeException e) {
+            throw new AssertionError("FAILED: " + name + " rejected: " + e.getMessage());
+        }
+    }
+
+    private static void expectHistoryInvalid(String name, String json) {
+        try {
+            HistoryCodec.validate(json);
+        } catch (IllegalArgumentException expected) {
+            passed++;
+            return;
+        }
+        throw new AssertionError("FAILED: " + name + " should be rejected");
     }
 }
