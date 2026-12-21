@@ -1,6 +1,6 @@
 # Miuin Android · 0.9.0-preview04
 
-带互动立绘的 Android 对话助手。主应用可以独立运行。需要本地 Python 或 Shell 时，再安装同签名的 **Miuin Runtime preview01**。
+带互动立绘的 Android 对话助手。主应用可以独立运行。需要本地 Python 或 Shell 时，再安装同签名的 **Miuin Runtime preview02**。
 
 | 模块 | 能力 | 运行要求 |
 | --- | --- | --- |

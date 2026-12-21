@@ -113,7 +113,14 @@ public final class LinuxRunner {
      * @throws IOException On cancel, timeout, invalid arguments, busy runner, or launch failure.
      */
     public String run(String command, int timeoutSeconds) throws IOException {
-        return engine.run(command, timeoutSeconds);
+        if (!RuntimeExecutionGate.tryEnter()) {
+            throw new IOException("Another Linux command is already running");
+        }
+        try {
+            return engine.run(command, timeoutSeconds);
+        } finally {
+            RuntimeExecutionGate.exit();
+        }
     }
 
     /**

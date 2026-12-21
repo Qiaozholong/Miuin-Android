@@ -50,6 +50,7 @@ node main-app/tests/model/model_bridge.test.mjs
 python main-app/tests/run_jvm_tests.py --sdk $env:ANDROID_HOME --jdk $env:JAVA_HOME
 python main-app/tests/sandbox/run_tests.py
 python runtime/tests/check_binding.py
+python runtime/tests/workspace/run_tests.py --sdk $env:ANDROID_HOME
 ```
 
 真机核验时先单独启动主应用，再安装并打开 Runtime。在主应用批准一次 Python 自检，拒绝一次命令，最后停止一次长任务并再次自检。

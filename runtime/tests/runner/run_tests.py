@@ -277,6 +277,7 @@ def main(argv: list[str] | None = None) -> int:
         src_dir / "LinuxProcessEngine.java",
     ]
     android_sources = pure_sources + [
+        src_dir / "RuntimeExecutionGate.java",
         src_dir / "LinuxRunner.java",
     ]
 

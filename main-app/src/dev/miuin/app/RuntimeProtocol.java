@@ -15,17 +15,23 @@ final class RuntimeProtocol {
     static final String DESCRIPTOR = "dev.miuin.runtime.IRuntimeService";
 
     static final int PROTOCOL_MAJOR = 1;
-    static final int PROTOCOL_MINOR = 0;
+    static final int PROTOCOL_MINOR = 1;
     static final int FEATURE_NONE = 0;
+    static final int FEATURE_WORKSPACE = 1 << 0;
+    static final int CLIENT_FEATURES = FEATURE_WORKSPACE;
 
     static final int TX_HANDSHAKE = android.os.IBinder.FIRST_CALL_TRANSACTION + 0;
     static final int TX_RUN = android.os.IBinder.FIRST_CALL_TRANSACTION + 1;
     static final int TX_CANCEL = android.os.IBinder.FIRST_CALL_TRANSACTION + 2;
+    static final int TX_WORKSPACE = android.os.IBinder.FIRST_CALL_TRANSACTION + 3;
 
     static final int MAX_REQUEST_ID_CHARS = 64;
+    static final int MAX_TOOL_NAME_CHARS = 32;
     static final int MAX_COMMAND_UTF8_BYTES = 2048;
     static final int MAX_OUTPUT_UTF8_BYTES = 8192;
     static final int MAX_TIMEOUT_SECONDS = 60;
+    static final int MAX_WORKSPACE_TIMEOUT_SECONDS = 600;
+    static final int MAX_WORKSPACE_ARGS_UTF8_BYTES = 400 * 1024;
 
     static final int HANDSHAKE_OK = 0;
     static final int HANDSHAKE_MAJOR_MISMATCH = 1;
@@ -40,6 +46,7 @@ final class RuntimeProtocol {
 
     static final long BIND_TIMEOUT_MS = 5000L;
     static final long HANDSHAKE_TIMEOUT_MS = 4000L;
+    static final long WORKSPACE_TIMEOUT_GRACE_SECONDS = 12L;
 
     static boolean isValidRequestId(String id) {
         if (id == null || id.isEmpty() || id.length() > MAX_REQUEST_ID_CHARS) {
@@ -58,8 +65,31 @@ final class RuntimeProtocol {
         return true;
     }
 
+    static boolean isValidToolName(String tool) {
+        if (tool == null || tool.isEmpty() || tool.length() > MAX_TOOL_NAME_CHARS) {
+            return false;
+        }
+        for (int i = 0; i < tool.length(); i++) {
+            char c = tool.charAt(i);
+            boolean lower = c >= 'a' && c <= 'z';
+            boolean other = c >= '0' && c <= '9' || c == '_';
+            if (i == 0) {
+                if (!lower) {
+                    return false;
+                }
+            } else if (!lower && !other) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static boolean isMajorCompatible(int serverMajor) {
         return serverMajor == PROTOCOL_MAJOR;
+    }
+
+    static boolean isWorkspaceSupported(int serverMinor, int serverFeatures) {
+        return serverMinor >= 1 && (serverFeatures & FEATURE_WORKSPACE) != 0;
     }
 
     static int clampTimeoutSeconds(int seconds) {
@@ -67,6 +97,13 @@ final class RuntimeProtocol {
             return 1;
         }
         return Math.min(seconds, MAX_TIMEOUT_SECONDS);
+    }
+
+    static int clampWorkspaceTimeoutSeconds(int seconds) {
+        if (seconds < 1) {
+            return 1;
+        }
+        return Math.min(seconds, MAX_WORKSPACE_TIMEOUT_SECONDS);
     }
 
     private RuntimeProtocol() {

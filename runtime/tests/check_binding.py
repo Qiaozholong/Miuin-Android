@@ -8,7 +8,8 @@ bind = src.split("public IBinder onBind(", 1)[1].split("return binder;", 1)[0]
 assert "verifyCaller(" not in bind and "getCallingUid(" not in bind
 assert "RuntimeProtocol.ACTION_BIND" in bind
 transaction = src.split("protected boolean onTransact(", 1)[1].split("private void handleHandshake", 1)[0]
-for method in ("handleHandshake(", "handleRun(", "handleCancel("):
+assert "RuntimeProtocol.TX_WORKSPACE" in transaction
+for method in ("handleHandshake(", "handleRun(", "handleCancel(", "handleWorkspace("):
     assert transaction.index("verifyCaller();") < transaction.index(method)
 manifest = ET.parse(root / "AndroidManifest.xml")
 ns = "{http://schemas.android.com/apk/res/android}"

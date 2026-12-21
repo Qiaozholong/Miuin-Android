@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible local APK builder for Miuin Runtime 0.9.0-runtime-preview01.
+"""Reproducible local APK builder for Miuin Runtime 0.9.0-runtime-preview02.
 
 The Runtime package intentionally declares ZERO uses-permission (no INTERNET, no storage) and
 bundles only the verified ARM64 PRoot binaries and rootfs archive outside assets/. It exports a
@@ -24,8 +24,8 @@ from typing import Any
 IS_WINDOWS = os.name == "nt"
 DEFAULT_MIN_SDK = 26
 DEFAULT_TARGET_SDK = 35
-DEFAULT_VERSION_CODE = 1
-DEFAULT_VERSION_NAME = "0.9.0-runtime-preview01"
+DEFAULT_VERSION_CODE = 2
+DEFAULT_VERSION_NAME = "0.9.0-runtime-preview02"
 EXPECTED_PACKAGE = "dev.miuin.runtime"
 DEFAULT_R_PACKAGE = "dev.miuin.runtime"
 EXPECTED_LABEL = "Miuin Runtime"
@@ -508,7 +508,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     script_dir = Path(__file__).resolve().parent
     default_sdk = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
     default_jdk = os.environ.get("JAVA_HOME")
-    parser = argparse.ArgumentParser(description="Build and verify Miuin Runtime 0.9.0-runtime-preview01 APK.")
+    parser = argparse.ArgumentParser(description="Build and verify Miuin Runtime 0.9.0-runtime-preview02 APK.")
     parser.add_argument("--sdk", type=Path, default=Path(default_sdk) if default_sdk else None)
     parser.add_argument("--android-jar", type=Path, default=None)
     parser.add_argument("--build-tools", type=Path, default=None)

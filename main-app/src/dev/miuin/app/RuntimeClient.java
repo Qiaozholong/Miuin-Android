@@ -12,9 +12,11 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.RemoteException;
+import android.os.TransactionTooLargeException;
 
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -162,6 +164,8 @@ final class RuntimeClient {
     private HandshakeInfo handshake;
     private volatile String activeRequestId;
     private volatile IBinder activeBinder;
+    private volatile String activeWorkspaceRequestId;
+    private volatile IBinder activeWorkspaceBinder;
     private volatile boolean closed;
 
     RuntimeClient(Context context) {
@@ -505,7 +509,7 @@ final class RuntimeClient {
             data.writeInterfaceToken(RuntimeProtocol.DESCRIPTOR);
             data.writeInt(RuntimeProtocol.PROTOCOL_MAJOR);
             data.writeInt(RuntimeProtocol.PROTOCOL_MINOR);
-            data.writeInt(RuntimeProtocol.FEATURE_NONE);
+            data.writeInt(RuntimeProtocol.CLIENT_FEATURES);
             boolean ok = svc.transact(RuntimeProtocol.TX_HANDSHAKE, data, reply, 0);
             if (!ok) {
                 throw new RuntimeRemoteException("PROTOCOL_ERROR", "Miuin Runtime 未响应协议握手。");
@@ -683,6 +687,188 @@ final class RuntimeClient {
     }
 
     // -------------------------------------------------------------------------
+    // Typed workspace operations (negotiated protocol minor 1 feature)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Executes one typed workspace tool through the authenticated Runtime Binder service.
+     *
+     * <p>Blocking call intended for a background thread. Returns the success JSON object text;
+     * failures are thrown as {@link RuntimeRemoteException} (an {@link java.io.IOException}) or
+     * another {@link java.io.IOException}. Never retries or replays the operation.
+     *
+     * @param id             Caller-chosen request ID (also usable with {@link #cancelWorkspace}).
+     * @param tool           Exact workspace tool name from the shared contract.
+     * @param argsJson       JSON object text with the tool arguments.
+     * @param timeoutSeconds Execution timeout in seconds (clamped to 1..600).
+     */
+    String workspace(
+            final String id,
+            final String tool,
+            final String argsJson,
+            int timeoutSeconds
+    ) throws java.io.IOException {
+        if (!RuntimeProtocol.isValidRequestId(id)) {
+            throw new RuntimeRemoteException("INVALID_ID", "请求编号无效。");
+        }
+        if (!RuntimeProtocol.isValidToolName(tool)) {
+            throw new RuntimeRemoteException("INVALID_TOOL", "工具名称无效。");
+        }
+        final String args = argsJson == null ? "{}" : argsJson;
+        if (args.getBytes(StandardCharsets.UTF_8).length
+                > RuntimeProtocol.MAX_WORKSPACE_ARGS_UTF8_BYTES) {
+            throw new RuntimeRemoteException("ERROR", "参数过大，无法发送到 Miuin Runtime。");
+        }
+        final int timeout = RuntimeProtocol.clampWorkspaceTimeoutSeconds(timeoutSeconds);
+        final IBinder svc = ensureConnected(RuntimeProtocol.BIND_TIMEOUT_MS);
+        HandshakeInfo hs;
+        synchronized (bindLock) {
+            hs = handshake;
+        }
+        if (hs == null || !RuntimeProtocol.isWorkspaceSupported(hs.minor, hs.features)) {
+            throw new RuntimeRemoteException("UNSUPPORTED_WORKSPACE",
+                    "当前 Miuin Runtime 版本较旧，不支持工作区工具，请升级 Miuin Runtime 后重新检测。");
+        }
+        activeWorkspaceRequestId = id;
+        activeWorkspaceBinder = svc;
+        try {
+            Future<String> future = txExecutor.submit(
+                    () -> transactWorkspace(svc, id, tool, args, timeout));
+            try {
+                return future.get(
+                        timeout + RuntimeProtocol.WORKSPACE_TIMEOUT_GRACE_SECONDS,
+                        TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                cancelWorkspace(id);
+                future.cancel(true);
+                throw new RuntimeRemoteException("TIMEOUT", "操作执行超时，已请求取消。");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                cancelWorkspace(id);
+                throw new RuntimeRemoteException("INTERRUPTED", "已取消本次操作。");
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof RuntimeRemoteException) {
+                    throw (RuntimeRemoteException) cause;
+                }
+                if (cause instanceof java.io.IOException) {
+                    throw (java.io.IOException) cause;
+                }
+                throw new RuntimeRemoteException("ERROR", "工作区操作失败，请重试。");
+            }
+        } finally {
+            if (id.equals(activeWorkspaceRequestId)) {
+                activeWorkspaceRequestId = null;
+                activeWorkspaceBinder = null;
+            }
+        }
+    }
+
+    /** Thread-safe, non-blocking cancel of a workspace request by ID (dispatched off main). */
+    void cancelWorkspace(final String id) {
+        if (!RuntimeProtocol.isValidRequestId(id)) {
+            return;
+        }
+        IBinder svc = activeWorkspaceBinder;
+        if (svc == null || !svc.isBinderAlive()) {
+            synchronized (bindLock) {
+                svc = service;
+            }
+        }
+        if (svc == null) {
+            return;
+        }
+        final IBinder target = svc;
+        try {
+            controlExecutor.execute(() -> {
+                Parcel data = Parcel.obtain();
+                Parcel reply = Parcel.obtain();
+                try {
+                    data.writeInterfaceToken(RuntimeProtocol.DESCRIPTOR);
+                    data.writeString(id);
+                    target.transact(RuntimeProtocol.TX_CANCEL, data, reply, 0);
+                    reply.readInt();
+                } catch (Throwable ignored) {
+                } finally {
+                    data.recycle();
+                    reply.recycle();
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private String transactWorkspace(
+            IBinder svc,
+            String requestId,
+            String tool,
+            String argsJson,
+            int timeoutSeconds
+    ) throws RuntimeRemoteException {
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(RuntimeProtocol.DESCRIPTOR);
+            data.writeString(requestId);
+            data.writeString(tool);
+            data.writeString(argsJson);
+            data.writeInt(timeoutSeconds);
+            boolean ok = svc.transact(RuntimeProtocol.TX_WORKSPACE, data, reply, 0);
+            if (!ok) {
+                throw new RuntimeRemoteException("ERROR", "Miuin Runtime 未响应工作区请求。");
+            }
+            int status = reply.readInt();
+            String payload = reply.readString();
+            if (status == RuntimeProtocol.STATUS_OK) {
+                if (payload == null || payload.isEmpty()) {
+                    throw new RuntimeRemoteException("PROTOCOL_ERROR", "Miuin Runtime 返回了空结果。");
+                }
+                return payload;
+            }
+            if (status == RuntimeProtocol.STATUS_CANCELLED) {
+                throw new RuntimeRemoteException("CANCELLED",
+                        payload != null && !payload.isEmpty() ? payload : "已取消本次操作。");
+            }
+            if (status == RuntimeProtocol.STATUS_TIMEOUT) {
+                throw new RuntimeRemoteException("TIMEOUT",
+                        payload != null && !payload.isEmpty()
+                                ? payload : "操作执行超时，已终止。");
+            }
+            if (status == RuntimeProtocol.STATUS_BUSY) {
+                throw new RuntimeRemoteException("BUSY",
+                        payload != null && !payload.isEmpty()
+                                ? payload : "已有操作正在执行，请稍后再试。");
+            }
+            if (status == RuntimeProtocol.STATUS_DENIED) {
+                throw new RuntimeRemoteException("DENIED",
+                        payload != null && !payload.isEmpty()
+                                ? payload : "Miuin Runtime 拒绝了本次调用。");
+            }
+            throw new RuntimeRemoteException("ERROR",
+                    payload != null && !payload.isEmpty()
+                            ? payload : "工作区操作失败，请重试。");
+        } catch (RuntimeRemoteException e) {
+            throw e;
+        } catch (SecurityException e) {
+            throw new RuntimeRemoteException("DENIED",
+                    "Miuin Runtime 拒绝了本次调用（调用方身份校验未通过）。");
+        } catch (TransactionTooLargeException e) {
+            throw new RuntimeRemoteException("ERROR", "参数过大，无法发送到 Miuin Runtime。");
+        } catch (android.os.DeadObjectException e) {
+            resetConnection("DEAD", "Miuin Runtime 进程已退出，请重新检测或重试。", true);
+            throw new RuntimeRemoteException("PROCESS_DIED",
+                    "Miuin Runtime 进程已退出，本次操作结果未知，未自动重放。");
+        } catch (RemoteException e) {
+            resetConnection("DEAD", "Miuin Runtime 连接异常，请重新检测或重试。", true);
+            throw new RuntimeRemoteException("PROCESS_DIED",
+                    "Miuin Runtime 连接异常，本次操作结果未知，未自动重放。");
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Probe and lifecycle
     // -------------------------------------------------------------------------
 
@@ -735,6 +921,8 @@ final class RuntimeClient {
         closed = true;
         activeRequestId = null;
         activeBinder = null;
+        activeWorkspaceRequestId = null;
+        activeWorkspaceBinder = null;
         final ServiceConnection conn;
         synchronized (bindLock) {
             IBinder old = service;

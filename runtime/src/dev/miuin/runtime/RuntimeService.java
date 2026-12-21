@@ -9,6 +9,8 @@ import android.os.Parcel;
 import android.os.RemoteException;
 import android.os.Build;
 
+import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -22,7 +24,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *       Every protocol transaction verifies {@link Binder#getCallingUid()} against the
  *       single same-signature {@code dev.miuin.app} package via {@link SignatureTrust}.</li>
  *   <li>Never accepts commands from Intents; only authenticated Binder transactions.</li>
- *   <li>Single-flight execution, non-blocking cancel, 60s timeout, 8 KiB tail-capped output.</li>
+ *   <li>Single-flight execution, non-blocking cancel, legacy 60s timeout/8 KiB output contract,
+ *       plus negotiated typed workspace tools (minor version 1, workspace feature bit).</li>
+ *   <li>Workspace tools are pure-Java, path-confined to {@code filesDir/linux/workspace}, bounded,
+ *       and serialized with the UI runner through {@link RuntimeExecutionGate}.</li>
  *   <li>Never initiates model or network requests; has no network permission at all.</li>
  *   <li>All data lives under this package's own {@code filesDir/linux}; never touches or migrates
  *       any other package's workspace (including preview02's {@code dev.miuin.linuxlab}).</li>
@@ -35,6 +40,7 @@ public final class RuntimeService extends Service {
     private volatile String activeRequestId = null;
     private volatile CancelFlag activeCancelFlag = null;
     private volatile LinuxRunner runner;
+    private volatile RuntimeWorkspaceTools workspaceTools;
     private Binder binder;
 
     /** Mutable cancel flag shared with the in-flight run before/while it launches. */
@@ -42,10 +48,67 @@ public final class RuntimeService extends Service {
         volatile boolean cancelRequested = false;
     }
 
+    private final class AndroidCommandExecutor implements RuntimeWorkspaceTools.CommandExecutor {
+        private final LinuxRunner target;
+
+        AndroidCommandExecutor(LinuxRunner target) {
+            this.target = target;
+        }
+
+        @Override
+        public String run(String guestCommand, int timeoutSeconds) throws java.io.IOException {
+            LinuxRunner r = target;
+            if (r == null) {
+                throw new java.io.IOException("runner unavailable");
+            }
+            return r.run(guestCommand, timeoutSeconds);
+        }
+
+        @Override
+        public void cancel() {
+            LinuxRunner r = target;
+            if (r != null) {
+                try {
+                    r.cancel();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         runner = new LinuxRunner(getApplicationContext());
+        RuntimeWorkspaceTools tools = null;
+        try {
+            RuntimeWorkspace workspace = new RuntimeWorkspace(
+                    LinuxInstaller.getWorkspaceDir(getApplicationContext()));
+            File guestTmp = new File(
+                    LinuxInstaller.getRootfsDir(getApplicationContext()), "tmp");
+            tools = new RuntimeWorkspaceTools(
+                    workspace,
+                    guestTmp,
+                    new AndroidCommandExecutor(runner),
+                    new RuntimeWorkspaceTools.EnvironmentProbe() {
+                        @Override
+                        public boolean environmentInstalled() {
+                            try {
+                                return LinuxInstaller.isInstalled(getApplicationContext());
+                            } catch (Throwable t) {
+                                return false;
+                            }
+                        }
+
+                        @Override
+                        public String runtimeVersion() {
+                            return getRuntimeVersionName() + " (" + getRuntimeVersionCode() + ")";
+                        }
+                    });
+        } catch (Throwable t) {
+            tools = null;
+        }
+        workspaceTools = tools;
         binder = new ServiceBinder();
     }
 
@@ -62,6 +125,12 @@ public final class RuntimeService extends Service {
     @Override
     public void onDestroy() {
         try {
+            synchronized (runLock) {
+                CancelFlag flag = activeCancelFlag;
+                if (flag != null) {
+                    flag.cancelRequested = true;
+                }
+            }
             LinuxRunner r = runner;
             if (r != null) {
                 r.cancel();
@@ -84,7 +153,8 @@ public final class RuntimeService extends Service {
         protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
             if (code != RuntimeProtocol.TX_HANDSHAKE && code != RuntimeProtocol.TX_RUN
-                    && code != RuntimeProtocol.TX_CANCEL) {
+                    && code != RuntimeProtocol.TX_CANCEL
+                    && code != RuntimeProtocol.TX_WORKSPACE) {
                 return super.onTransact(code, data, reply, flags);
             }
             verifyCaller();
@@ -102,6 +172,10 @@ public final class RuntimeService extends Service {
                 }
                 if (code == RuntimeProtocol.TX_CANCEL) {
                     handleCancel(data, reply);
+                    return true;
+                }
+                if (code == RuntimeProtocol.TX_WORKSPACE) {
+                    handleWorkspace(data, reply);
                     return true;
                 }
             } catch (SecurityException e) {
@@ -132,7 +206,7 @@ public final class RuntimeService extends Service {
         reply.writeInt(result);
         reply.writeInt(RuntimeProtocol.PROTOCOL_MAJOR);
         reply.writeInt(RuntimeProtocol.PROTOCOL_MINOR);
-        reply.writeInt(RuntimeProtocol.FEATURE_SSE_NONE);
+        reply.writeInt(RuntimeProtocol.SERVER_FEATURES);
         reply.writeInt(getRuntimeVersionCode());
         reply.writeString(getRuntimeVersionName());
         reply.writeInt(isEnvironmentInstalled() ? 1 : 0);
@@ -229,6 +303,135 @@ public final class RuntimeService extends Service {
         }
         reply.writeInt(status);
         reply.writeString(payload == null ? "" : payload);
+    }
+
+    private void handleWorkspace(Parcel data, Parcel reply) {
+        data.enforceInterface(RuntimeProtocol.DESCRIPTOR);
+        String requestId = data.readString();
+        String tool = data.readString();
+        String argsJson = data.readString();
+        int timeoutSeconds = data.readInt();
+
+        if (!RuntimeProtocol.isValidRequestId(requestId)) {
+            reply.writeInt(RuntimeProtocol.STATUS_ERROR);
+            reply.writeString("请求编号无效。");
+            return;
+        }
+        if (!RuntimeProtocol.isValidToolName(tool)) {
+            reply.writeInt(RuntimeProtocol.STATUS_ERROR);
+            reply.writeString("工具名称无效。");
+            return;
+        }
+        if (argsJson == null) {
+            reply.writeInt(RuntimeProtocol.STATUS_ERROR);
+            reply.writeString("参数格式无效。");
+            return;
+        }
+        if (argsJson.getBytes(StandardCharsets.UTF_8).length
+                > RuntimeProtocol.MAX_WORKSPACE_ARGS_UTF8_BYTES) {
+            reply.writeInt(RuntimeProtocol.STATUS_ERROR);
+            reply.writeString("参数过大。");
+            return;
+        }
+        final int timeout = RuntimeProtocol.clampWorkspaceTimeoutSeconds(timeoutSeconds);
+        final RuntimeWorkspaceTools tools = workspaceTools;
+        if (tools == null) {
+            reply.writeInt(RuntimeProtocol.STATUS_ERROR);
+            reply.writeString("工作区初始化失败，请重新打开 Miuin Runtime 后重试。");
+            return;
+        }
+        final boolean executionTool =
+                "execute_python".equals(tool) || "linux_shell".equals(tool);
+
+        final CancelFlag flag = new CancelFlag();
+        synchronized (runLock) {
+            if (running.get() || activeRequestId != null) {
+                reply.writeInt(RuntimeProtocol.STATUS_BUSY);
+                reply.writeString("已有操作正在执行中，请等待完成或先取消。");
+                return;
+            }
+            running.set(true);
+            activeRequestId = requestId;
+            activeCancelFlag = flag;
+        }
+
+        int status = RuntimeProtocol.STATUS_OK;
+        String payload = "";
+        boolean gateEntered = false;
+        try {
+            if (!RuntimeExecutionGate.tryEnter()) {
+                status = RuntimeProtocol.STATUS_BUSY;
+                payload = "已有 Linux 命令正在执行中，请稍后再试。";
+            } else {
+                gateEntered = true;
+                if (flag.cancelRequested) {
+                    status = RuntimeProtocol.STATUS_CANCELLED;
+                    payload = "已取消本次操作。";
+                } else {
+                    String preError = null;
+                    if (executionTool) {
+                        try {
+                            LinuxInstaller.ensure(getApplicationContext(), null);
+                        } catch (Throwable installError) {
+                            preError = LinuxApprovalPolicy.mapInstallError(installError, false);
+                        }
+                    }
+                    if (preError != null) {
+                        status = RuntimeProtocol.STATUS_ERROR;
+                        payload = preError;
+                    } else if (flag.cancelRequested) {
+                        status = RuntimeProtocol.STATUS_CANCELLED;
+                        payload = executionTool ? "已取消本次命令执行。" : "已取消本次操作。";
+                    } else {
+                        try {
+                            payload = tools.handle(
+                                    tool,
+                                    argsJson,
+                                    timeout,
+                                    new RuntimeWorkspace.CancelSignal() {
+                                        @Override
+                                        public boolean isCancelled() {
+                                            return flag.cancelRequested;
+                                        }
+                                    });
+                            status = RuntimeProtocol.STATUS_OK;
+                        } catch (WorkspaceToolException e) {
+                            status = mapWorkspaceStatus(e.kind);
+                            payload = e.getMessage();
+                        } catch (Throwable t) {
+                            status = RuntimeProtocol.STATUS_ERROR;
+                            payload = "工作区操作失败，请稍后重试。";
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (gateEntered) {
+                RuntimeExecutionGate.exit();
+            }
+            synchronized (runLock) {
+                running.set(false);
+                activeRequestId = null;
+                if (activeCancelFlag == flag) {
+                    activeCancelFlag = null;
+                }
+            }
+        }
+        reply.writeInt(status);
+        reply.writeString(payload == null ? "" : payload);
+    }
+
+    private static int mapWorkspaceStatus(WorkspaceToolException.Kind kind) {
+        if (kind == WorkspaceToolException.Kind.CANCELLED) {
+            return RuntimeProtocol.STATUS_CANCELLED;
+        }
+        if (kind == WorkspaceToolException.Kind.TIMEOUT) {
+            return RuntimeProtocol.STATUS_TIMEOUT;
+        }
+        if (kind == WorkspaceToolException.Kind.BUSY) {
+            return RuntimeProtocol.STATUS_BUSY;
+        }
+        return RuntimeProtocol.STATUS_ERROR;
     }
 
     private void handleCancel(Parcel data, Parcel reply) {
