@@ -1,45 +1,24 @@
-# Miuin · Android 0.9.0-preview01
+# Miuin Android · 0.9.0-preview03
 
-一个可以离线试用的 Android 互动角色与 JavaScript 工作区。对话使用 **规则式 Mock**，不连接大模型。示例数据和你写的脚本由本机 Rhino 执行。无需账号、Termux 或 Linux 镜像。
+带互动立绘的 Android 对话助手。主应用可以独立运行。需要本地 Python 或 Shell 时，再安装同签名的 **Miuin Runtime preview01**。
 
-## 先试这三件事
+| 模块 | 能力 | 运行要求 |
+| --- | --- | --- |
+| [主应用](main-app/) | 离线 Mock、可选 OpenAI 兼容模型、隔离的 Rhino 脚本、CSV 汇总和导出 | Android 8.0+ |
+| [Runtime](runtime/) | Ubuntu Base 24.04.3、Python 3.12、PRoot、持久化工作区 | ARM64，无联网权限，独立应用 UID |
 
-1. 在对话页点「现在几点，眨下眼」。检查本机小时和短暂的表情反应。
-2. 点「汇总示例 CSV」。内置数据有 4 行，数量合计 8，金额合计 210。预览结果后可通过系统文件选择器保存 `summary.json`。导入自己的 UTF-8 CSV 时，请使用首行列名，再点「汇总当前 CSV」。
-3. 在沙盒页输入 JSON 数组 `[3,2,1,2]`，运行下面的函数体，预期得到数字 `8`。
+## 试用
 
-```js
-return input.reduce(function (sum, x) { return sum + x; }, 0);
-```
+1. 启动主应用，在离线模式点「汇总示例 CSV」，预览统计结果并导出 summary.json。公开版使用 SVG 立绘。
+2. 如需在线对话，在「模型设置」填入可信服务的 HTTPS Base URL、模型 ID 和 API Key。客户端使用 Chat Completions 与 SSE。密钥由原生层使用 Android Keystore 加密保存。启用模型后，会话内容及工具结果可能发给服务商，请勿输入敏感数据。
+3. 安装 Runtime 并打开一次，完成初始化后回主应用点「重新检测」。发送 `/linux python3 -c "print(6*7)"`，核对原生弹窗中的命令，选择「仅本次执行」，预期返回 42。
 
-只保留当前会话上下文。没有长期记忆、聊天数据库、MCP 或后台服务管理器。请主动导出需要保留的结果。导出的文件由你选择的文档提供方管理，重置聊天不会删除它们。
+显式 /linux 命令走本地路径，限单行、60 秒和 8 KiB 输出。PRoot 与 Runtime 共享 UID，命令能修改工作区和 Runtime 的私有数据。只执行可信命令，停止不能撤销已完成的写入。
 
-## 运行边界
+## 预览版边界
 
-- Android 8.0 起，建议使用新版 Android System WebView。包名 `dev.miuin.preview`。应用未申请联网和共享存储权限，文件通过系统选择器导入与导出。
-- WebView 显示内置页面和原创 SVG 立绘。输入的脚本经 Android 桥传入未导出的隔离进程服务。脚本只接收 JSON，不能通过工具接口直接调用 Android、Node.js 或浏览器 API。
-- 文件上限 64 KiB，脚本上限 8 KiB，结果上限 64 KiB，脚本默认执行时间 3 秒。取消与超时会终止执行。预览阶段请用非敏感的测试数据，尚未完成设备安全审计。
-- 本仓库不包含私有立绘、签名材料或已下载的依赖。只使用自己信任且有权使用的立绘页面，替换的页面与应用共享宿主桥。
+- 当前会话只保存在内存中。主应用导入的文件不会自动复制到 Runtime 工作区。
+- 新包名分别为 dev.miuin.app 和 dev.miuin.runtime，不自动迁移早期测试版数据。
+- 本地版本已在一加 Ace 6 上验证双包绑定、审批、取消与恢复。模型协议使用本地模拟服务测试，尚未全面验证真实供应商。部分模型错误会显示通用提示。
 
-## 从源码构建
-
-准备 Python 3.10+、JDK 17、Android SDK Platform 35 和 Build-Tools 35，设置 `ANDROID_SDK_ROOT`。在项目根目录运行
-
-```sh
-python tools/fetch_sandbox.py
-python build.py
-```
-
-首次构建会生成本地测试签名。保留签名可用于以后覆盖安装，切勿提交。详细参数见 [BUILD.md](BUILD.md)。
-
-## 验证
-
-```sh
-node tests/agent/run.mjs
-python tests/sandbox/run_tests.py
-python tests/ui/test_ui.py
-```
-
-对话测试使用 Node 26，界面测试另需 Python Playwright、Chrome 和 Node。桌面浏览器测试模拟 Android 桥，JVM 测试运行真实 Rhino。它们无法覆盖 Android WebView、隔离服务的 Binder 通信、软键盘和系统文件选择器。真机验收时请复测上面的三个场景、取消后重跑、切后台后恢复以及导出文件内容。
-
-详见 [对话与工具](AGENT.md) · [沙盒](SANDBOX.md) · [界面](UI.md) · [许可说明](NOTICE.md)。
+本次为源码发布。请参阅 [本地构建与测试](BUILD.md) 和 [依赖与授权](NOTICE.md)。

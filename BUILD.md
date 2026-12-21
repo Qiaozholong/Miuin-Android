@@ -1,68 +1,54 @@
-# Miuin Android 0.9.0-preview01 构建说明
+# 从源码构建
 
-本项目采用无 Gradle、手工 `javac` + `d8` + `aapt2` + `zipalign` + `apksigner` 的可复现构建流程，由根目录 [build.py](build.py) 驱动。
+在仓库根目录操作。以下示例使用 PowerShell 7、Python 3.11+、JDK 21、Git、Android SDK Platform 35 与 Build Tools 35。设置 ANDROID_HOME 和 JAVA_HOME。Node.js 22.18+ 用于运行 ESM 测试。
 
-## 1. 环境准备
+## 本地签名
 
-- **JDK**：JDK 17 或更高版本（编译参数固定为 `--release 8`），确保 `java` / `javac` / `keytool` 在 `PATH` 中，或通过 `--jdk` / `JAVA_HOME` 指定。
-- **Python**：Python 3.10+。
-- **Android SDK**：包含 `android-35/android.jar`（或 `platforms/android-35/android.jar`）以及 Build-Tools（支持标准 `build-tools/35.*` 目录或紧凑型 `android-15` 子树，需包含 `aapt2`、`zipalign`、`lib/d8.jar`、`lib/apksigner.jar`）。
-- **本地沙盒依赖**：先按 `SANDBOX.md` 说明拉取本地 `libs/*.jar`（该目录 jar 仅留本地，不入库）。
-
-## 2. 公开版构建（默认公开立绘）
-
-默认使用仓库内置的 `assets/portrait.html` 构建公开尝鲜版，输出至被 `.gitignore` 忽略的 `build/` 目录：
+两包必须使用同一个签名。仓库只包含公开证书指纹。自建时请在仓库之外准备自己的 PKCS12 密钥库和仅自己可读的单行密码文件。以下示例使用相同的密钥和密钥库密码。不要提交这些文件。
 
 ```powershell
-python build.py --sdk <ANDROID_SDK_DIR>
+$ks = Join-Path $HOME 'miuin.p12'
+$pw = Join-Path $HOME 'miuin.pass'
+# 仅在首次创建时执行，先准备好密码文件
+keytool -genkeypair -alias miuin -keyalg RSA -keysize 3072 -validity 3650 -dname 'CN=Miuin Local' -storetype PKCS12 -keystore $ks -storepass:file $pw
+keytool -list -v -keystore $ks -storepass:file $pw -alias miuin
 ```
 
-也可通过环境变量 `ANDROID_SDK_ROOT`（或 `ANDROID_HOME`）省去 `--sdk` 参数：
+将证书 SHA-256 转为无冒号的 64 位小写十六进制，用它替换以下四个文件中 EXPECTED_CERT_SHA256 的值。保留签名检查。自己的证书无法覆盖其他签名的安装包。
+
+- main-app/build.py
+- main-app/src/dev/miuin/app/SignatureTrust.java
+- runtime/build.py
+- runtime/src/dev/miuin/runtime/SignatureTrust.java
+
+## 主应用
 
 ```powershell
-$env:ANDROID_SDK_ROOT = "<ANDROID_SDK_DIR>"
-python build.py
+$opts = @('--sdk', $env:ANDROID_HOME, '--jdk', $env:JAVA_HOME, '--keystore', $ks, '--store-pass-file', $pw, '--key-alias', 'miuin')
+python main-app/tools/fetch_sandbox.py
+python main-app/build.py @opts --build-dir work/main --out work/Miuin.apk
 ```
 
-## 3. 使用独立测试签名（推荐放在项目外目录）
+## 可选 Runtime
 
-为避免私钥或口令文件落入源码目录，建议将本机测试签名放在项目外目录：
+以下步骤从本地 RikkaHub 3.2.0 Git 标签读取 ARM64 PRoot，下载并校验固定的 Ubuntu 和 Python 包，在本机组装镜像。请先阅读 [依赖说明](NOTICE.md)。如果只运行主应用，可跳过本节。
 
 ```powershell
-python build.py `
-  --sdk <ANDROID_SDK_DIR> `
-  --keystore <OUTSIDE_DIR>\miuin-preview-debug.p12 `
-  --store-pass-file <OUTSIDE_DIR>\miuin-preview-debug.pass `
-  --create-keystore
+git clone --branch 3.2.0 --depth 1 https://github.com/rikkahub/rikkahub.git work/RikkaHub
+python runtime/tools/prepare_proot.py --repo work/RikkaHub
+python runtime/tools/prepare_rootfs.py
+python runtime/build.py @opts --build-dir work/runtime --out work/Miuin-Runtime.apk
 ```
 
-- 首次运行会自动生成 RSA-2048 PKCS12 测试签名与随机口令文件，且脚本绝不会在终端打印口令或密钥。
-- 后续构建无需 `--create-keystore`（保留也安全，已有 keystore 不会覆盖）。
-
-## 4. 可选私有立绘覆盖构建（仅构建时替换，不入库）
-
-如需在本地打包时替换为私有单文件立绘 HTML（例如旧版兼容立绘页面），使用 `--portrait` 参数：
+## 离线回归
 
 ```powershell
-python build.py `
-  --sdk <ANDROID_SDK_DIR> `
-  --portrait <PATH_TO_PRIVATE_PORTRAIT_HTML>
+node main-app/tests/agent/run.mjs
+node main-app/tests/ui/test_bridge.mjs
+node main-app/tests/model/model_bridge.test.mjs
+python main-app/tests/run_jvm_tests.py --sdk $env:ANDROID_HOME --jdk $env:JAVA_HOME
+python main-app/tests/sandbox/run_tests.py
+python runtime/tests/check_binding.py
 ```
 
-构建脚本会先将 `assets/` 复制到临时目录 `build/staged-assets/`，仅替换其中的 `portrait.html`，**绝不会修改源码目录中的 `assets/portrait.html`**。默认输出文件名为 `build/miuin-android-0.9.0-preview01-private.apk`。
-
-## 5. 自动校验项与产物特性
-
-`build.py` 默认在打包完成后自动执行以下校验（可用 `--no-verify` 跳过）：
-
-1. **签名校验**：`apksigner verify --verbose --min-sdk-version 26`，强校验 APK Signature Scheme **v2** 与 **v3** 同时为 `true`。
-2. **字节对齐**：`zipalign -c 4` 通过。
-3. **清单与权限校验**：`aapt2 dump badging` 确认包名为 `dev.miuin.preview`、`minSdkVersion=26`、`targetSdkVersion=35`，且**零 `uses-permission`**（无网络、无存储权限，文件读写仅走系统 SAF）。
-4. **隔离进程服务校验**：`aapt2 dump xmltree` 确认 `.SandboxService` 声明了 `android:isolatedProcess="true"` 与 `android:exported="false"`。
-5. **包内容校验**：确认包含 `AndroidManifest.xml`、`resources.arsc`、`classes.dex`、`assets/index.html`、`assets/portrait.html`，且未混入任何 `.p12`/`.jks`/`.keystore`/`.pass` 密钥文件。
-
-## 6. 并存安装与宿主边界说明
-
-- **可并存安装**：包名为 `dev.miuin.preview`，应用名为「Miuin 尝鲜版」，与旧版独立立绘包（`local.miuin.portrait`）互不冲突，可在同一设备并存。
-- **离线安全边界**：WebView 仅通过白名单拦截 `https://miuin.local/` 下的打包资源，禁用外网加载、文件/内容协议访问、Cookie、DOM 持久存储、弹窗、下载与外部导航；仅允许同源 `/portrait.html` 作为立绘 iframe 加载。
-- **无持久化记忆**：仅保留当前会话内存上下文，退出或重置后不落盘。
+真机核验时先单独启动主应用，再安装并打开 Runtime。在主应用批准一次 Python 自检，拒绝一次命令，最后停止一次长任务并再次自检。

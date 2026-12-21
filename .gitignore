@@ -21,3 +21,12 @@ __pycache__/
 Thumbs.db
 .idea/
 *.iml
+
+**/libs/
+/work*/
+/private/
+.env*
+*.pem
+*.key
+*.der
+*.p8

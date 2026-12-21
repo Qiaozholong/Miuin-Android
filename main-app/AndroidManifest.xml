@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.miuin.app"
+    android:versionCode="3"
+    android:versionName="0.9.0-preview03">
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="35" />
+
+    <!-- Only network for the native HTTPS model client, plus the Runtime signature binding permission. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="dev.miuin.runtime.permission.BIND_RUNTIME" />
+
+    <!-- Same signature permission is also declared here to avoid install-order registration gaps. -->
+    <permission
+        android:name="dev.miuin.runtime.permission.BIND_RUNTIME"
+        android:protectionLevel="signature" />
+
+    <queries>
+        <package android:name="dev.miuin.runtime" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="false"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name="dev.miuin.app.MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize|stateHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name="dev.miuin.app.SettingsActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode"
+            android:exported="false"
+            android:label="@string/settings_title"
+            android:windowSoftInputMode="adjustResize|stateVisible" />
+
+        <service
+            android:name="dev.miuin.app.SandboxService"
+            android:exported="false"
+            android:isolatedProcess="true" />
+    </application>
+</manifest>
