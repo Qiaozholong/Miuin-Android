@@ -223,6 +223,17 @@ export function validateToolCallBatch(toolCalls, options = {}) {
         )
       };
     }
+    // Native model protocol caps tool-call ids at 64 characters; reject early so
+    // invalid history never crosses the bridge or breaks provider requests.
+    if (call.id.length > 64) {
+      return {
+        ok: false,
+        error: createError(
+          ERROR_CODE.INVALID_TOOL_BATCH,
+          `Tool call at index ${i} id exceeds 64 characters`
+        )
+      };
+    }
 
     if (typeof call.name !== 'string' || call.name.trim().length === 0) {
       return {

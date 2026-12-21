@@ -136,16 +136,24 @@ export async function runLinuxTests() {
       ['ls /no_such_path'],
       ['false']
     ]);
-    assert.deepEqual(
-      observedTools.map((t) => [t.name, t.args, t.ok]),
-      [
-        ['linux_shell', { command: 'uname -m' }, true],
-        ['linux_shell', { command: 'python3 -c "print(6*7)"' }, true],
-        ['linux_shell', { command: 'true' }, true],
-        ['linux_shell', { command: 'ls /no_such_path' }, true],
-        ['linux_shell', { command: 'false' }, true]
-      ]
-    );
+    assert.equal(observedTools.length, 10);
+    for (let i = 0; i < 5; i += 1) {
+      const start = observedTools[i * 2];
+      const end = observedTools[i * 2 + 1];
+      assert.equal(start.phase, 'start');
+      assert.equal(end.phase, 'end');
+      assert.equal(start.name, 'linux_shell');
+      assert.equal(end.name, 'linux_shell');
+      assert.equal(start.id, end.id);
+      assert.equal(end.ok, true);
+      assert.equal(typeof end.elapsedMs, 'number');
+      assert.ok(end.elapsedMs >= 0);
+      assert.equal('args' in start, false);
+      assert.equal('args' in end, false);
+      assert.equal('result' in end, false);
+      assert.equal('output' in end, false);
+      assert.equal(JSON.stringify(observedTools).includes('uname -m'), false);
+    }
     assert.equal(sandbox.calls.length, 0);
   });
 
@@ -174,7 +182,11 @@ export async function runLinuxTests() {
     assert.equal('artifact' in rExplicit, false);
     assert.equal(sandbox.calls.length, 0);
     assert.equal(linuxCalls.length, 1);
-    assert.deepEqual(observedTools.map((t) => t.name), ['linux_shell']);
+    assert.deepEqual(
+      observedTools.filter((t) => t.phase === 'start').map((t) => t.name),
+      ['linux_shell']
+    );
+    assert.equal(observedTools.length, 2);
 
     // /linux message must NOT hijack address name
     const who = await agent.send('我叫什么', null);
@@ -644,7 +656,7 @@ export async function runLinuxTests() {
     assert.match(rTime.text, /阿青，现在是 8 点/);
 
     assert.deepEqual(
-      trace.map((t) => [t.name, t.ok]),
+      trace.filter((t) => t.phase === 'end').map((t) => [t.name, t.ok]),
       [
         ['linux_shell', true],
         ['linux_shell', true],

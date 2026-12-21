@@ -161,5 +161,30 @@ export async function runCoreTests() {
     assert.equal(session.history().length, 0);
   });
 
+  await test('core: rejects overlong tool call ids early (native protocol compatibility)', async () => {
+    let executed = 0;
+    const session = createSession({
+      tools: [
+        {
+          name: 'ping',
+          description: 'ping',
+          validate: () => true,
+          execute: () => {
+            executed += 1;
+            return { pong: 1 };
+          }
+        }
+      ],
+      model: () => ({
+        toolCalls: [{ id: 'x'.repeat(65), name: 'ping', args: {} }]
+      })
+    });
+    const res = await session.send('hello');
+    assert.equal(res.status, STATUS.PROTOCOL_ERROR);
+    assert.equal(res.error.code, ERROR_CODE.INVALID_TOOL_BATCH);
+    assert.equal(executed, 0);
+    assert.equal(session.history().length, 0);
+  });
+
   return results;
 }

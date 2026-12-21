@@ -122,9 +122,26 @@ export async function runAgentTests() {
     assert.equal(rTimeWink.reaction, 'wink');
     assert.equal('artifact' in rTimeWink, false);
     assert.deepEqual(
-      observedTools.map((t) => t.name),
-      ['request_reaction', 'get_local_hour']
+      observedTools.map((t) => [t.phase, t.name]),
+      [
+        ['start', 'request_reaction'],
+        ['end', 'request_reaction'],
+        ['start', 'get_local_hour'],
+        ['end', 'get_local_hour']
+      ]
     );
+    for (const ev of observedTools) {
+      assert.equal(typeof ev.id, 'string');
+      assert.ok(ev.id.length > 0);
+      assert.equal('args' in ev, false);
+      assert.equal('result' in ev, false);
+      assert.equal('output' in ev, false);
+      assert.equal(typeof ev.summary, 'string');
+      if (ev.phase === 'end') {
+        assert.equal(typeof ev.ok, 'boolean');
+        assert.equal(Number.isInteger(ev.elapsedMs) && ev.elapsedMs >= 0, true);
+      }
+    }
 
     const rSmile = await agent.send('笑一笑吧', null);
     assert.equal(rSmile.status, 'ok');
@@ -170,9 +187,18 @@ export async function runAgentTests() {
       name: SAMPLE_CSV.name,
       csv: SAMPLE_CSV.text
     });
-    assert.deepEqual(tools.map((t) => [t.name, t.args]), [
-      ['summarize_csv', { source: 'sample' }]
-    ]);
+    assert.deepEqual(
+      tools.map((t) => [t.phase, t.name]),
+      [
+        ['start', 'summarize_csv'],
+        ['end', 'summarize_csv']
+      ]
+    );
+    for (const ev of tools) {
+      assert.equal('args' in ev, false);
+      assert.equal('result' in ev, false);
+      assert.equal(typeof ev.summary, 'string');
+    }
 
     // Also verify UI quick-chip prompts work end-to-end
     const quickSample = await agent.send('汇总示例 CSV', null);
