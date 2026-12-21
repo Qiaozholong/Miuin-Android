@@ -43,7 +43,7 @@ final class ModelClient {
 
     static final int MAX_REQUEST_JSON_BYTES = 256 * 1024;
     static final int MAX_MESSAGES = 64;
-    static final int MAX_TOOLS = 16;
+    static final int MAX_TOOLS = 32;
     static final int MAX_TOOL_CALLS = 4;
     static final int MAX_RESPONSE_TEXT_BYTES = 64 * 1024;
     static final int MAX_TOOL_ARGS_BYTES = 16 * 1024;

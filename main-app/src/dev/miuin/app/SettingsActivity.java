@@ -3,6 +3,7 @@ package dev.miuin.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
+import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.os.Bundle;
 import android.text.InputType;
@@ -15,6 +16,10 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -29,6 +34,11 @@ import java.util.concurrent.Executors;
  * fixed hello prompt (no tools, no prior messages, no redirects/retries, never automatic).
  */
 public class SettingsActivity extends Activity {
+
+    static final String EXTRA_FOCUS_POLICY = "focus_policy";
+    static final String EXTRA_SESSION_GRANTS_JSON = "session_grants_json";
+    static final String EXTRA_REVOKED_SESSION_TOOLS = "revoked_session_tools";
+    static final String EXTRA_CLEAR_SESSION_GRANTS = "clear_session_grants";
 
     private static final int BG = 0xFF10182B;
     private static final int CARD = 0xFF17223B;
@@ -50,13 +60,76 @@ public class SettingsActivity extends Activity {
     private volatile boolean testInFlight = false;
     private volatile ModelClient.CancelToken activeTestToken = null;
 
+    private final Set<String> sessionGrants = new LinkedHashSet<String>();
+    private final Set<String> revokedSession = new LinkedHashSet<String>();
+    private boolean clearAllSession = false;
+    private boolean resultPrepared = false;
+    private ScrollView rootScroll;
+    private LinearLayout policyCard;
+    private TextView policyModeView;
+    private EditText policyTimeoutInput;
+    private EditText policyModelCallsInput;
+    private EditText policyToolCallsInput;
+    private LinearLayout policyRulesContainer;
+    private LinearLayout policyGrantsContainer;
+    private TextView policyStatusView;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
+        loadSessionGrantsFromIntent();
         buildUi();
         loadConfig();
+        if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_FOCUS_POLICY, false)
+                && rootScroll != null && policyCard != null) {
+            rootScroll.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (policyCard != null) {
+                        rootScroll.smoothScrollTo(0, policyCard.getTop());
+                    }
+                }
+            });
+        }
+    }
+
+    @Override
+    public void finish() {
+        preparePolicyResult();
+        super.finish();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        finish();
+    }
+
+    private void preparePolicyResult() {
+        if (resultPrepared) {
+            return;
+        }
+        resultPrepared = true;
+        Intent data = new Intent();
+        StringBuilder sb = new StringBuilder();
+        for (String tool : revokedSession) {
+            if (sb.length() > 0) {
+                sb.append(',');
+            }
+            sb.append(tool);
+        }
+        data.putExtra(EXTRA_REVOKED_SESSION_TOOLS, sb.toString());
+        data.putExtra(EXTRA_CLEAR_SESSION_GRANTS, clearAllSession);
+        setResult(RESULT_OK, data);
+    }
+
+    private void loadSessionGrantsFromIntent() {
+        String json = getIntent() == null
+                ? null : getIntent().getStringExtra(EXTRA_SESSION_GRANTS_JSON);
+        Set<String> decoded = ToolPolicy.decodeGrantToolList(json);
+        sessionGrants.addAll(decoded);
     }
 
     @Override
@@ -94,6 +167,7 @@ public class SettingsActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
         scroll.setFillViewport(true);
+        rootScroll = scroll;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -215,6 +289,8 @@ public class SettingsActivity extends Activity {
         card.addView(clearKeyBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        buildPolicySection(root);
+
         Button backBtn = new Button(this);
         backBtn.setText("返回");
         backBtn.setTextColor(TEXT);
@@ -234,6 +310,498 @@ public class SettingsActivity extends Activity {
         root.addView(statusView);
 
         setContentView(scroll);
+    }
+
+    // -------------------------------------------------------------------------
+    // Native tool policy & budget settings (separate from model configuration)
+    // -------------------------------------------------------------------------
+
+    private void buildPolicySection(LinearLayout root) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        card.setBackgroundColor(CARD);
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.topMargin = dp(18);
+        root.addView(card, cardLp);
+        policyCard = card;
+
+        TextView title = new TextView(this);
+        title.setText("工具权限与预算（原生设置）");
+        title.setTextColor(TEXT);
+        title.setTextSize(17);
+        card.addView(title);
+
+        TextView note = new TextView(this);
+        note.setText("权限规则只能在此原生页面由您修改，WebView 与模型无法自行提权。默认严格模式；"
+                + "删除、导入、导出始终单独确认；自动模式需明确风险确认。授权分为仅本次、本会话"
+                + "（切换会话、页面重置或进程结束后清除）与始终允许（仅可在此页撤销）。");
+        note.setTextColor(MUTED);
+        note.setTextSize(11);
+        note.setPadding(0, dp(4), 0, dp(8));
+        card.addView(note);
+
+        policyModeView = new TextView(this);
+        policyModeView.setTextColor(TEXT);
+        policyModeView.setTextSize(13);
+        policyModeView.setPadding(0, dp(4), 0, dp(6));
+        card.addView(policyModeView);
+
+        Button modeBtn = new Button(this);
+        modeBtn.setText("修改权限模式");
+        modeBtn.setTextColor(TEXT);
+        modeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showModeDialog();
+            }
+        });
+        card.addView(modeBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        policyTimeoutInput = addField(card, "工具超时时间（60–600 秒）",
+                InputType.TYPE_CLASS_NUMBER, false);
+        policyModelCallsInput = addField(card, "每回合模型调用上限（1–24）",
+                InputType.TYPE_CLASS_NUMBER, false);
+        policyToolCallsInput = addField(card, "每回合工具调用上限（1–16）",
+                InputType.TYPE_CLASS_NUMBER, false);
+
+        Button saveBudgetBtn = new Button(this);
+        saveBudgetBtn.setText("保存预算");
+        saveBudgetBtn.setTextColor(TEXT);
+        saveBudgetBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                handlePolicyBudgetSave();
+            }
+        });
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sbLp.topMargin = dp(6);
+        card.addView(saveBudgetBtn, sbLp);
+
+        TextView rulesTitle = new TextView(this);
+        rulesTitle.setText("按工具权限（点按可设置默认 / 询问 / 允许 / 禁止）");
+        rulesTitle.setTextColor(MUTED);
+        rulesTitle.setTextSize(12);
+        rulesTitle.setPadding(0, dp(12), 0, dp(4));
+        card.addView(rulesTitle);
+
+        policyRulesContainer = new LinearLayout(this);
+        policyRulesContainer.setOrientation(LinearLayout.VERTICAL);
+        card.addView(policyRulesContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView grantsTitle = new TextView(this);
+        grantsTitle.setText("已授权工具（可列表查看并撤销）");
+        grantsTitle.setTextColor(MUTED);
+        grantsTitle.setTextSize(12);
+        grantsTitle.setPadding(0, dp(12), 0, dp(4));
+        card.addView(grantsTitle);
+
+        policyGrantsContainer = new LinearLayout(this);
+        policyGrantsContainer.setOrientation(LinearLayout.VERTICAL);
+        card.addView(policyGrantsContainer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        Button revokeAllBtn = new Button(this);
+        revokeAllBtn.setText("撤销全部许可（始终允许与本会话）");
+        revokeAllBtn.setTextColor(DANGER);
+        revokeAllBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmRevokeAllGrants();
+            }
+        });
+        LinearLayout.LayoutParams raLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        raLp.topMargin = dp(8);
+        card.addView(revokeAllBtn, raLp);
+
+        Button resetBtn = new Button(this);
+        resetBtn.setText("恢复默认权限与预算");
+        resetBtn.setTextColor(DANGER);
+        resetBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                confirmResetPolicy();
+            }
+        });
+        card.addView(resetBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        policyStatusView = new TextView(this);
+        policyStatusView.setTextColor(MUTED);
+        policyStatusView.setTextSize(13);
+        policyStatusView.setPadding(0, dp(8), 0, 0);
+        card.addView(policyStatusView);
+
+        updatePolicyBudgetFields(PolicyStore.load(this));
+        refreshPolicyUi();
+    }
+
+    private void updatePolicyBudgetFields(ToolPolicy policy) {
+        ToolPolicy p = policy == null ? ToolPolicy.defaults() : policy;
+        if (policyTimeoutInput != null) {
+            policyTimeoutInput.setText(String.valueOf(p.timeoutSeconds));
+        }
+        if (policyModelCallsInput != null) {
+            policyModelCallsInput.setText(String.valueOf(p.maxModelCalls));
+        }
+        if (policyToolCallsInput != null) {
+            policyToolCallsInput.setText(String.valueOf(p.maxToolCalls));
+        }
+    }
+
+    private void refreshPolicyUi() {
+        ToolPolicy p = PolicyStore.load(this);
+        if (policyModeView != null) {
+            policyModeView.setText("当前模式：" + p.mode.label + "（" + p.mode.wire + "）");
+        }
+        if (policyRulesContainer != null) {
+            policyRulesContainer.removeAllViews();
+            for (final String tool : ToolCatalog.CONFIGURABLE_TOOLS) {
+                ToolPolicy.Rule rule = p.ruleFor(tool);
+                String ruleText = rule == null ? "默认（跟随模式）" : rule.label;
+                StringBuilder text = new StringBuilder();
+                text.append(ToolCatalog.label(tool)).append("（").append(tool).append("）：")
+                        .append(ruleText);
+                if (p.hasPermanentGrant(tool)) {
+                    text.append("；始终允许");
+                }
+                if (sessionGrants.contains(tool)) {
+                    text.append("；本会话允许");
+                }
+                Button btn = new Button(this);
+                btn.setText(text.toString());
+                btn.setAllCaps(false);
+                btn.setTextColor(TEXT);
+                btn.setTextSize(12);
+                btn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showRuleDialog(tool);
+                    }
+                });
+                policyRulesContainer.addView(btn, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+        }
+        if (policyGrantsContainer != null) {
+            policyGrantsContainer.removeAllViews();
+            int rows = 0;
+            for (final String tool : ToolCatalog.CONFIGURABLE_TOOLS) {
+                final boolean permanent = p.hasPermanentGrant(tool);
+                final boolean session = sessionGrants.contains(tool);
+                if (permanent) {
+                    Button btn = new Button(this);
+                    btn.setText("撤销 " + ToolCatalog.label(tool) + "（始终允许）");
+                    btn.setTextColor(DANGER);
+                    btn.setTextSize(12);
+                    btn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            revokePermanentGrant(tool);
+                        }
+                    });
+                    policyGrantsContainer.addView(btn, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+                    rows++;
+                }
+                if (session) {
+                    Button btn = new Button(this);
+                    btn.setText("撤销 " + ToolCatalog.label(tool) + "（本会话允许）");
+                    btn.setTextColor(DANGER);
+                    btn.setTextSize(12);
+                    btn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            revokeSessionGrant(tool);
+                        }
+                    });
+                    policyGrantsContainer.addView(btn, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+                    rows++;
+                }
+            }
+            if (rows == 0) {
+                TextView empty = new TextView(this);
+                empty.setText("暂无已授权工具。");
+                empty.setTextColor(MUTED);
+                empty.setTextSize(12);
+                policyGrantsContainer.addView(empty);
+            }
+        }
+    }
+
+    private void showModeDialog() {
+        final ToolPolicy.Mode current = PolicyStore.load(this).mode;
+        final ToolPolicy.Mode[] modes = ToolPolicy.Mode.values();
+        String[] labels = new String[modes.length];
+        int checked = 0;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = modeOptionLabel(modes[i]);
+            if (modes[i] == current) {
+                checked = i;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择权限模式")
+                .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dialog.dismiss();
+                        selectMode(modes[which]);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private static String modeOptionLabel(ToolPolicy.Mode mode) {
+        switch (mode) {
+            case STRICT:
+                return "严格（strict）：未经授权时每次确认";
+            case READONLY:
+                return "只读（readonly）：只允许安全读取类工具";
+            case STANDARD:
+                return "标准（standard）：自动读取与创建/编辑，移动/导入/Shell/Python 仍确认";
+            case AUTO:
+                return "自动（auto）：不再逐次确认，需明确风险确认";
+            case DISABLED:
+                return "禁用（disabled）：禁止全部工具";
+            default:
+                return mode.label;
+        }
+    }
+
+    private void selectMode(final ToolPolicy.Mode mode) {
+        if (mode == ToolPolicy.Mode.AUTO) {
+            new AlertDialog.Builder(this)
+                    .setTitle("启用自动模式？")
+                    .setMessage("自动模式将不再逐次确认安全读取、创建/编辑、移动、导入文件以及 "
+                            + "Shell/Python 执行。Shell/Python 可在 Miuin Runtime 内任意执行代码，"
+                            + "能够读写工作区并访问 Runtime 私有数据；工具内容与结果可能发送给已配置的"
+                            + "模型服务商。删除、导入、导出仍会单独确认。请仅在充分了解风险后启用。")
+                    .setPositiveButton("我了解风险，启用自动模式",
+                            new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    applyMode(mode);
+                                }
+                            })
+                    .setNegativeButton("取消", new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            showPolicyStatus("已取消启用自动模式。", true);
+                        }
+                    })
+                    .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                        @Override
+                        public void onCancel(DialogInterface dialog) {
+                            showPolicyStatus("已取消启用自动模式。", true);
+                        }
+                    })
+                    .show();
+            return;
+        }
+        applyMode(mode);
+    }
+
+    private void applyMode(ToolPolicy.Mode mode) {
+        try {
+            ToolPolicy p = PolicyStore.load(this);
+            PolicyStore.save(this, p.withMode(mode));
+            refreshPolicyUi();
+            showPolicyStatus("已切换权限模式：" + mode.label + "（" + mode.wire + "）。", false);
+        } catch (Throwable t) {
+            showPolicyStatus("保存权限模式失败，请重试。", true);
+        }
+    }
+
+    private void handlePolicyBudgetSave() {
+        int timeout;
+        int modelCalls;
+        int toolCalls;
+        try {
+            timeout = Integer.parseInt(textOf(policyTimeoutInput).trim());
+            modelCalls = Integer.parseInt(textOf(policyModelCallsInput).trim());
+            toolCalls = Integer.parseInt(textOf(policyToolCallsInput).trim());
+        } catch (NumberFormatException e) {
+            showPolicyStatus("预算必须是整数。", true);
+            return;
+        }
+        String err = ToolPolicy.validateBudgets(timeout, modelCalls, toolCalls);
+        if (err != null) {
+            showPolicyStatus(err, true);
+            return;
+        }
+        try {
+            ToolPolicy p = PolicyStore.load(this);
+            ToolPolicy next = p.withBudgets(timeout, modelCalls, toolCalls);
+            PolicyStore.save(this, next);
+            updatePolicyBudgetFields(next);
+            refreshPolicyUi();
+            showPolicyStatus("已保存工具权限与预算。", false);
+        } catch (Throwable t) {
+            showPolicyStatus("保存预算失败，请重试。", true);
+        }
+    }
+
+    private void showRuleDialog(final String tool) {
+        final ToolPolicy.Rule current = PolicyStore.load(this).ruleFor(tool);
+        final ToolPolicy.Rule[] choices = new ToolPolicy.Rule[] {
+                null, ToolPolicy.Rule.ASK, ToolPolicy.Rule.ALLOW, ToolPolicy.Rule.BLOCK
+        };
+        final String[] labels = new String[] {
+                "默认（跟随模式）", "询问（每次都确认）", "允许（不逐次确认）", "禁止（始终拒绝）"
+        };
+        int checked = 0;
+        if (current == ToolPolicy.Rule.ASK) {
+            checked = 1;
+        } else if (current == ToolPolicy.Rule.ALLOW) {
+            checked = 2;
+        } else if (current == ToolPolicy.Rule.BLOCK) {
+            checked = 3;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("设置工具权限：" + ToolCatalog.label(tool))
+                .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dialog.dismiss();
+                        selectRule(tool, choices[which]);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void selectRule(final String tool, final ToolPolicy.Rule rule) {
+        if (rule == ToolPolicy.Rule.ALLOW && ToolCatalog.isExecTool(tool)) {
+            new AlertDialog.Builder(this)
+                    .setTitle("允许任意代码执行？")
+                    .setMessage("允许 " + ToolCatalog.label(tool) + " 后，模型可无需逐次确认执行任意 "
+                            + "Shell/Python 代码，能够读写工作区文件并访问 Miuin Runtime 的私有数据。"
+                            + "工具结果可能发送给模型服务商。确认允许？")
+                    .setPositiveButton("我了解风险，允许", new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            applyRule(tool, rule);
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        if (rule == ToolPolicy.Rule.ALLOW && ToolCatalog.isAlwaysConfirm(tool)) {
+            new AlertDialog.Builder(this)
+                    .setTitle("该工具始终需要确认")
+                    .setMessage("删除、导入、导出始终需要您单独确认，“允许”规则不会跳过确认；"
+                            + "如需拒绝请选择“禁止”。仍要保存此规则？")
+                    .setPositiveButton("仍然设置允许", new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            applyRule(tool, rule);
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        applyRule(tool, rule);
+    }
+
+    private void applyRule(String tool, ToolPolicy.Rule rule) {
+        try {
+            ToolPolicy p = PolicyStore.load(this);
+            ToolPolicy next = p.withRule(tool, rule);
+            PolicyStore.save(this, next);
+            refreshPolicyUi();
+            String label = rule == null ? "默认（跟随模式）" : rule.label;
+            showPolicyStatus("已更新 " + ToolCatalog.label(tool) + " 规则：" + label + "。", false);
+        } catch (Throwable t) {
+            showPolicyStatus("保存工具规则失败，请重试。", true);
+        }
+    }
+
+    private void revokePermanentGrant(String tool) {
+        try {
+            ToolPolicy p = PolicyStore.load(this);
+            PolicyStore.save(this, p.revokePermanentGrant(tool));
+            refreshPolicyUi();
+            showPolicyStatus("已撤销始终允许：" + ToolCatalog.label(tool) + "。", false);
+        } catch (Throwable t) {
+            showPolicyStatus("撤销许可失败，请重试。", true);
+        }
+    }
+
+    private void revokeSessionGrant(String tool) {
+        sessionGrants.remove(tool);
+        revokedSession.add(tool);
+        refreshPolicyUi();
+        showPolicyStatus("已撤销本会话许可，关闭设置页后生效。", false);
+    }
+
+    private void confirmRevokeAllGrants() {
+        new AlertDialog.Builder(this)
+                .setTitle("撤销全部许可？")
+                .setMessage("将撤销所有“始终允许”许可，并清除当前会话的全部许可。")
+                .setPositiveButton("撤销全部", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        try {
+                            ToolPolicy p = PolicyStore.load(SettingsActivity.this);
+                            PolicyStore.save(SettingsActivity.this,
+                                    p.revokeAllPermanentGrants());
+                            revokedSession.addAll(sessionGrants);
+                            sessionGrants.clear();
+                            clearAllSession = true;
+                            refreshPolicyUi();
+                            showPolicyStatus("已撤销全部许可。", false);
+                        } catch (Throwable t) {
+                            showPolicyStatus("撤销全部许可失败，请重试。", true);
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void confirmResetPolicy() {
+        new AlertDialog.Builder(this)
+                .setTitle("恢复默认权限与预算？")
+                .setMessage("将恢复严格模式、超时 60 秒、每回合模型 24 次 / 工具 16 次，"
+                        + "并清除全部单独规则、始终允许许可与当前会话许可。")
+                .setPositiveButton("恢复默认", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        try {
+                            ToolPolicy defaults = ToolPolicy.defaults();
+                            PolicyStore.save(SettingsActivity.this, defaults);
+                            revokedSession.addAll(sessionGrants);
+                            sessionGrants.clear();
+                            clearAllSession = true;
+                            updatePolicyBudgetFields(defaults);
+                            refreshPolicyUi();
+                            showPolicyStatus("已恢复默认权限与预算。", false);
+                        } catch (Throwable t) {
+                            showPolicyStatus("恢复默认设置失败，请重试。", true);
+                        }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showPolicyStatus(String text, boolean error) {
+        if (policyStatusView != null) {
+            policyStatusView.setText(text);
+            policyStatusView.setTextColor(error ? DANGER : ACCENT);
+        }
     }
 
     private void addPresetButton(LinearLayout parent, String label, View.OnClickListener listener) {

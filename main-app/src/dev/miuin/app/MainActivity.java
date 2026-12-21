@@ -55,6 +55,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -85,33 +86,22 @@ public class MainActivity extends Activity {
     static final int MAX_INPUT_BYTES = 64 * 1024;
     static final int MAX_OUTPUT_BYTES = 64 * 1024;
     static final int MAX_RESULT_ENVELOPE_BYTES = MAX_OUTPUT_BYTES + 1024;
+    static final int MAX_ERROR_MESSAGE_CHARS = 300;
     static final int MAX_PATH_LENGTH = 256;
     static final int MAX_PATH_SEGMENTS = 10;
     static final int MAX_FILENAME_LENGTH = 120;
-    static final int MAX_ERROR_MESSAGE_CHARS = 300;
 
     private static final int BG_COLOR = 0xFF10182B;
     private static final int REQ_OPEN_DOCUMENT = 1001;
     private static final int REQ_CREATE_DOCUMENT = 1002;
+    private static final int REQ_TOOL_IMPORT = 1004;
+    private static final int REQ_TOOL_EXPORT = 1005;
+    private static final int REQ_POLICY_SETTINGS = 1006;
     private static final long RENDER_CRASH_WINDOW_MS = 10000L;
     private static final long RENDER_CRASH_MAX_BACKOFF_MS = 3000L;
 
     private static final Pattern ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final Pattern SEGMENT_PATTERN = Pattern.compile("^[A-Za-z0-9._-]+$");
-
-    private static final String CSP_HTML =
-            "default-src 'self'; "
-            + "script-src 'self' 'unsafe-inline'; "
-            + "style-src 'self' 'unsafe-inline'; "
-            + "img-src 'self' data: blob:; "
-            + "media-src 'self' data: blob:; "
-            + "font-src 'self' data:; "
-            + "connect-src 'self' data:; "
-            + "frame-src 'self'; "
-            + "frame-ancestors 'self'; "
-            + "object-src 'none'; "
-            + "base-uri 'self'; "
-            + "form-action 'self'";
 
     private static final String[] PICK_MIME_TYPES = new String[] {
             "text/csv",
@@ -155,10 +145,24 @@ public class MainActivity extends Activity {
         MIME_WHITELIST = Collections.unmodifiableMap(m);
     }
 
+    private static final String CSP_HTML =
+            "default-src 'self'; "
+            + "script-src 'self' 'unsafe-inline'; "
+            + "style-src 'self' 'unsafe-inline'; "
+            + "img-src 'self' data: blob:; "
+            + "media-src 'self' data: blob:; "
+            + "font-src 'self' data:; "
+            + "connect-src 'self' data:; "
+            + "frame-src 'self'; "
+            + "frame-ancestors 'self'; "
+            + "object-src 'none'; "
+            + "base-uri 'self'; "
+            + "form-action 'self'";
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService historyExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService linuxExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService toolExecutor = Executors.newFixedThreadPool(4);
     private final ExecutorService modelExecutor = Executors.newSingleThreadExecutor();
     private final Object modelLock = new Object();
 
@@ -166,7 +170,7 @@ public class MainActivity extends Activity {
     private WebView webView;
     private SandboxClient sandboxClient;
     private volatile RuntimeClient runtimeClient;
-    private LinuxApprovalController linuxApprovalController;
+    private ToolRequestController toolController;
     private volatile String activeModelId = null;
     private volatile ModelClient.CancelToken activeModelToken = null;
 
@@ -180,6 +184,12 @@ public class MainActivity extends Activity {
     private String pendingPickId = null;
     private String pendingSaveId = null;
     private byte[] pendingSaveBytes = null;
+
+    // Single in-flight native tool SAF dialog / policy settings state (main thread only)
+    private String pendingToolSafId = null;
+    private int pendingToolSafKind = 0;
+    private byte[] pendingToolSafExportBytes = null;
+    private boolean policySettingsOpen = false;
 
     private final Runnable recreateWebViewTask = new Runnable() {
         @Override
@@ -211,9 +221,21 @@ public class MainActivity extends Activity {
         WebView.setWebContentsDebuggingEnabled(false);
         sandboxClient = new SandboxClient(getApplicationContext());
         runtimeClient = new RuntimeClient(getApplicationContext());
-        linuxApprovalController = new LinuxApprovalController(
-                new AndroidLinuxApprovalHost(),
-                new AndroidLinuxBackend());
+        toolController = new ToolRequestController(
+                new AndroidToolHost(),
+                new AndroidWorkspaceTransport(),
+                new AndroidLegacyBackend(),
+                new ToolRequestController.Repository() {
+                    @Override
+                    public ToolPolicy load() {
+                        return PolicyStore.load(MainActivity.this);
+                    }
+
+                    @Override
+                    public void save(ToolPolicy policy) {
+                        PolicyStore.save(MainActivity.this, policy);
+                    }
+                });
         attachFreshWebView();
     }
 
@@ -235,6 +257,9 @@ public class MainActivity extends Activity {
         if (webView == null && !pendingWebViewRecreate) {
             attachFreshWebView();
         }
+        if (toolController != null) {
+            toolController.onHostResumed();
+        }
         if (webView != null) {
             webView.resumeTimers();
             webView.onResume();
@@ -250,8 +275,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         isForeground = false;
-        if (linuxApprovalController != null) {
-            linuxApprovalController.onActivityPaused();
+        if (toolController != null) {
+            toolController.onActivityPaused();
         }
         if (webView != null) {
             webView.onPause();
@@ -264,16 +289,16 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 29) {
             super.onTopResumedActivityChanged(isTopResumedActivity);
         }
-        if (!isTopResumedActivity && linuxApprovalController != null) {
-            linuxApprovalController.onActivityPaused();
+        if (!isTopResumedActivity && toolController != null) {
+            toolController.onActivityPaused();
         }
     }
 
     @Override
     protected void onStop() {
         isForeground = false;
-        if (linuxApprovalController != null) {
-            linuxApprovalController.onActivityPaused();
+        if (toolController != null) {
+            toolController.onActivityPaused();
         }
         if (webView != null) {
             webView.pauseTimers();
@@ -289,19 +314,23 @@ public class MainActivity extends Activity {
         pendingPickId = null;
         pendingSaveId = null;
         pendingSaveBytes = null;
+        pendingToolSafId = null;
+        pendingToolSafKind = 0;
+        pendingToolSafExportBytes = null;
+        policySettingsOpen = false;
 
-        if (linuxApprovalController != null) {
+        if (toolController != null) {
             try {
-                linuxApprovalController.onActivityDestroyed();
+                toolController.onActivityDestroyed();
             } catch (Throwable ignored) {
             }
-            linuxApprovalController = null;
+            toolController = null;
         }
 
         mainHandler.removeCallbacksAndMessages(null);
         ioExecutor.shutdownNow();
         historyExecutor.shutdownNow();
-        linuxExecutor.shutdownNow();
+        toolExecutor.shutdownNow();
         ModelClient.CancelToken token = activeModelToken;
         if (token != null) {
             try {
@@ -365,9 +394,7 @@ public class MainActivity extends Activity {
         if (destroyed || rootContainer == null) {
             return;
         }
-        if (linuxApprovalController != null) {
-            linuxApprovalController.onPageNavigationOrReset();
-        }
+        resetToolSession();
         detachAndDestroyWebView(webView);
         webView = null;
 
@@ -424,6 +451,26 @@ public class MainActivity extends Activity {
         next.loadUrl(ENTRY_URL);
     }
 
+    private void resetToolSession() {
+        if (toolController != null) {
+            toolController.onPageNavigationOrReset();
+        }
+        String pickId = pendingPickId;
+        pendingPickId = null;
+        String saveId = pendingSaveId;
+        pendingSaveId = null;
+        pendingSaveBytes = null;
+        if (pickId != null) {
+            deliverErrorResult(pickId, "页面已重置，已取消文件操作。");
+        }
+        if (saveId != null) {
+            deliverErrorResult(saveId, "页面已重置，已取消文件操作。");
+        }
+        pendingToolSafId = null;
+        pendingToolSafKind = 0;
+        pendingToolSafExportBytes = null;
+    }
+
     private void detachAndDestroyWebView(WebView target) {
         if (target == null) {
             return;
@@ -460,9 +507,7 @@ public class MainActivity extends Activity {
     private void handleRenderProcessGone(WebView crashedView) {
         if (crashedView == webView) {
             webView = null;
-            if (linuxApprovalController != null) {
-                linuxApprovalController.onPageNavigationOrReset();
-            }
+            resetToolSession();
         }
         detachAndDestroyWebView(crashedView);
         if (destroyed) {
@@ -626,9 +671,7 @@ public class MainActivity extends Activity {
             if (destroyed || view != webView) {
                 return;
             }
-            if (linuxApprovalController != null) {
-                linuxApprovalController.onPageNavigationOrReset();
-            }
+            resetToolSession();
             if (url == null || !url.startsWith("https://miuin.local/")) {
                 view.stopLoading();
             }
@@ -770,22 +813,34 @@ public class MainActivity extends Activity {
                     if (destroyed) {
                         return;
                     }
-                    RuntimeClient client = runtimeClient;
-                    if (client == null) {
-                        deliverErrorResult(id, "Miuin Runtime 客户端尚未就绪，请稍后重试。");
-                        return;
-                    }
-                    String unavailable = client.quickUnavailableMessage();
-                    if (unavailable != null) {
-                        deliverErrorResult(id, unavailable);
-                        return;
-                    }
-                    LinuxApprovalController controller = linuxApprovalController;
+                    ToolRequestController controller = toolController;
                     if (controller == null) {
-                        deliverErrorResult(id, "Linux 审批模块尚未就绪，请稍后重试。");
+                        deliverErrorResult(id, "工具权限模块尚未就绪，请稍后重试。");
                         return;
                     }
-                    controller.submitRequest(id, command);
+                    controller.handleLegacyLinux(id, command);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void toolRequest(final String id, final String sessionId, final String tool,
+                                final String argsJson) {
+            if (!isValidId(id)) {
+                return;
+            }
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed) {
+                        return;
+                    }
+                    ToolRequestController controller = toolController;
+                    if (controller == null) {
+                        deliverErrorResult(id, "工具权限模块尚未就绪，请稍后重试。");
+                        return;
+                    }
+                    controller.handleToolRequest(id, sessionId, tool, argsJson);
                 }
             });
         }
@@ -801,10 +856,11 @@ public class MainActivity extends Activity {
                     if (destroyed) {
                         return;
                     }
-                    if (LinuxApprovalPolicy.isValidLinuxId(id)) {
-                        LinuxApprovalController controller = linuxApprovalController;
+                    if (ToolCatalog.isValidToolId(id)
+                            || LinuxApprovalPolicy.isValidLinuxId(id)) {
+                        ToolRequestController controller = toolController;
                         if (controller != null) {
-                            controller.cancelById(id);
+                            controller.handleCancel(id);
                         }
                         return;
                     }
@@ -945,8 +1001,14 @@ public class MainActivity extends Activity {
                         return;
                     }
                     try {
-                        startActivity(new Intent(MainActivity.this, SettingsActivity.class));
+                        Intent intent = new Intent(MainActivity.this, SettingsActivity.class);
+                        ToolRequestController controller = toolController;
+                        intent.putExtra(SettingsActivity.EXTRA_SESSION_GRANTS_JSON,
+                                controller != null ? controller.sessionGrantsJson() : "{}");
+                        policySettingsOpen = true;
+                        startActivityForResult(intent, REQ_POLICY_SETTINGS);
                     } catch (Throwable t) {
+                        policySettingsOpen = false;
                         notifyHostNotice("无法打开模型设置页，请稍后重试。");
                     }
                 }
@@ -1225,7 +1287,7 @@ public class MainActivity extends Activity {
         if (destroyed) {
             return;
         }
-        if (pendingPickId != null || pendingSaveId != null) {
+        if (pendingPickId != null || pendingSaveId != null || pendingToolSafId != null) {
             deliverErrorResult(id, "已有文件操作正在进行，请先完成当前操作。");
             return;
         }
@@ -1252,7 +1314,7 @@ public class MainActivity extends Activity {
         if (destroyed) {
             return;
         }
-        if (pendingPickId != null || pendingSaveId != null) {
+        if (pendingPickId != null || pendingSaveId != null || pendingToolSafId != null) {
             deliverErrorResult(id, "已有文件操作正在进行，请先完成当前操作。");
             return;
         }
@@ -1322,6 +1384,70 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     handleSaveUriOnIo(id, uri, bytes);
+                }
+            });
+            return;
+        }
+
+        if (requestCode == REQ_POLICY_SETTINGS) {
+            policySettingsOpen = false;
+            String revoked = data != null
+                    ? data.getStringExtra(SettingsActivity.EXTRA_REVOKED_SESSION_TOOLS) : "";
+            boolean clearAll = data != null
+                    && data.getBooleanExtra(SettingsActivity.EXTRA_CLEAR_SESSION_GRANTS, false);
+            ToolRequestController controller = toolController;
+            if (controller != null) {
+                controller.onPolicySettingsClosed(revoked, clearAll);
+            }
+            return;
+        }
+
+        if (requestCode == REQ_TOOL_IMPORT) {
+            final String id = pendingToolSafId;
+            pendingToolSafId = null;
+            pendingToolSafKind = 0;
+            if (id == null) {
+                return;
+            }
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                ToolRequestController controller = toolController;
+                if (controller != null) {
+                    controller.onSafCancelled(id, "已取消选择文件。");
+                }
+                return;
+            }
+            final Uri uri = data.getData();
+            ioExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    handleToolImportUriOnIo(id, uri);
+                }
+            });
+            return;
+        }
+
+        if (requestCode == REQ_TOOL_EXPORT) {
+            final String id = pendingToolSafId;
+            final byte[] bytes = pendingToolSafExportBytes;
+            pendingToolSafId = null;
+            pendingToolSafKind = 0;
+            pendingToolSafExportBytes = null;
+            if (id == null) {
+                return;
+            }
+            if (resultCode != RESULT_OK || data == null || data.getData() == null
+                    || bytes == null) {
+                ToolRequestController controller = toolController;
+                if (controller != null) {
+                    controller.onSafCancelled(id, "已取消导出文件。");
+                }
+                return;
+            }
+            final Uri uri = data.getData();
+            ioExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    handleToolExportUriOnIo(id, uri, bytes);
                 }
             });
         }
@@ -1451,18 +1577,144 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void deliverLinuxSuccessResult(String id, String output) {
-        try {
-            JSONObject obj = new JSONObject();
-            obj.put("ok", true);
-            obj.put("value", output != null ? output : "");
-            deliverValidatedResult(id, obj.toString());
-        } catch (JSONException e) {
-            deliverErrorResult(id, "构造 Linux 执行结果失败。");
+    private void handleToolImportUriOnIo(final String id, Uri uri) {
+        if (destroyed) {
+            return;
         }
+        ContentResolver resolver = getContentResolver();
+        String rawName = null;
+        long reportedSize = -1L;
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(
+                    uri,
+                    new String[] { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE },
+                    null,
+                    null,
+                    null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                    rawName = cursor.getString(nameIdx);
+                }
+                int sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    reportedSize = cursor.getLong(sizeIdx);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            closeQuietly(cursor);
+        }
+        if (reportedSize > MAX_INPUT_BYTES) {
+            postSafCancelled(id, "所选文件超过 64 KiB UTF-8 限制。");
+            return;
+        }
+        byte[] data;
+        InputStream in = null;
+        try {
+            in = resolver.openInputStream(uri);
+            if (in == null) {
+                postSafCancelled(id, "无法读取所选文件。");
+                return;
+            }
+            data = readStreamBounded(in, MAX_INPUT_BYTES);
+            if (data == null) {
+                postSafCancelled(id, "所选文件超过 64 KiB UTF-8 限制。");
+                return;
+            }
+        } catch (Throwable t) {
+            postSafCancelled(id, "读取所选文件失败，请重试。");
+            return;
+        } finally {
+            closeQuietly(in);
+        }
+        final String text;
+        try {
+            text = decodeStrictUtf8(data);
+        } catch (CharacterCodingException e) {
+            postSafCancelled(id, "所选文件不是有效的 UTF-8 文本。");
+            return;
+        }
+        final String displayName = sanitizeFileName(rawName, "imported.txt");
+        if (displayName.isEmpty()
+                || !ToolArgumentValidator.isValidPath(displayName, false)) {
+            postSafCancelled(id, "导入文件名无效。");
+            return;
+        }
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed) {
+                    return;
+                }
+                ToolRequestController controller = toolController;
+                if (controller != null) {
+                    controller.onImportPicked(id, displayName, text);
+                }
+            }
+        });
     }
 
-    private final class AndroidLinuxApprovalHost implements LinuxApprovalController.HostBridge {
+    private void handleToolExportUriOnIo(final String id, Uri uri, byte[] bytes) {
+        if (destroyed) {
+            return;
+        }
+        ContentResolver resolver = getContentResolver();
+        OutputStream out = null;
+        try {
+            try {
+                out = resolver.openOutputStream(uri, "wt");
+            } catch (IllegalArgumentException ignored) {
+                out = resolver.openOutputStream(uri);
+            }
+            if (out == null) {
+                postExportSafFinished(id, false, "无法写入导出文件。");
+                return;
+            }
+            out.write(bytes);
+            out.flush();
+        } catch (Throwable t) {
+            postExportSafFinished(id, false, "写入导出文件失败，请重试。");
+            return;
+        } finally {
+            closeQuietly(out);
+        }
+        postExportSafFinished(id, true, null);
+    }
+
+    private void postSafCancelled(final String id, final String message) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed) {
+                    return;
+                }
+                ToolRequestController controller = toolController;
+                if (controller != null) {
+                    controller.onSafCancelled(id, message);
+                }
+            }
+        });
+    }
+
+    private void postExportSafFinished(final String id, final boolean ok,
+                                       final String message) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed) {
+                    return;
+                }
+                ToolRequestController controller = toolController;
+                if (controller != null) {
+                    controller.onExportSafFinished(id, ok, message);
+                }
+            }
+        });
+    }
+
+    private final class AndroidToolHost implements ToolRequestController.HostBridge {
         @Override
         public boolean isForegroundForNewApproval() {
             return !destroyed
@@ -1472,6 +1724,8 @@ public class MainActivity extends Activity {
                     && webView != null
                     && pendingPickId == null
                     && pendingSaveId == null
+                    && pendingToolSafId == null
+                    && !policySettingsOpen
                     && hasWindowFocus();
         }
 
@@ -1485,31 +1739,138 @@ public class MainActivity extends Activity {
         }
 
         @Override
-        public LinuxApprovalController.DialogHandle showApprovalDialog(
-                String exactCommand,
-                int utf8Bytes,
-                Runnable onApprove,
+        public ToolRequestController.DialogHandle showApprovalDialog(
+                ToolApprovalPresenter.ApprovalContent content,
+                Runnable onOnce,
+                Runnable onSession,
+                Runnable onPermanent,
                 Runnable onReject,
-                Runnable onCancel
-        ) {
-            return LinuxApprovalDialog.show(
-                    MainActivity.this,
-                    exactCommand,
-                    utf8Bytes,
-                    onApprove,
-                    onReject,
-                    onCancel
-            );
+                Runnable onCancel) {
+            return ToolApprovalDialog.show(
+                    MainActivity.this, content, onOnce, onSession, onPermanent,
+                    onReject, onCancel);
         }
 
         @Override
-        public void deliverSuccess(String id, String output) {
-            deliverLinuxSuccessResult(id, output);
+        public ToolRequestController.DialogHandle showAskUserDialog(
+                String question, List<String> options,
+                ToolRequestController.AskUserCallback callback) {
+            return AskUserDialog.show(MainActivity.this, question, options, callback);
         }
 
         @Override
-        public void deliverError(String id, String errorMessage) {
-            deliverErrorResult(id, errorMessage);
+        public String launchSafImport(String requestId) {
+            if (destroyed) {
+                return "页面已关闭。";
+            }
+            if (pendingPickId != null || pendingSaveId != null || pendingToolSafId != null) {
+                return "已有文件操作正在进行，请先完成当前操作。";
+            }
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            pendingToolSafId = requestId;
+            pendingToolSafKind = 1;
+            try {
+                startActivityForResult(intent, REQ_TOOL_IMPORT);
+            } catch (ActivityNotFoundException e) {
+                pendingToolSafId = null;
+                pendingToolSafKind = 0;
+                return "当前设备未找到系统文件选择器。";
+            } catch (Throwable t) {
+                pendingToolSafId = null;
+                pendingToolSafKind = 0;
+                return "无法打开系统文件选择器。";
+            }
+            return null;
+        }
+
+        @Override
+        public String launchSafExport(String requestId, String suggestedName, String text) {
+            if (destroyed) {
+                return "页面已关闭。";
+            }
+            if (pendingPickId != null || pendingSaveId != null || pendingToolSafId != null) {
+                return "已有文件操作正在进行，请先完成当前操作。";
+            }
+            String safeName = sanitizeFileName(suggestedName, "export.txt");
+            if (safeName.isEmpty()) {
+                safeName = "export.txt";
+            }
+            byte[] bytes = (text == null ? "" : text).getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > MAX_INPUT_BYTES) {
+                return "导出内容超过 64 KiB UTF-8 限制。";
+            }
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType(exportMimeForFileName(safeName));
+            intent.putExtra(Intent.EXTRA_TITLE, safeName);
+            pendingToolSafId = requestId;
+            pendingToolSafKind = 2;
+            pendingToolSafExportBytes = bytes;
+            try {
+                startActivityForResult(intent, REQ_TOOL_EXPORT);
+            } catch (ActivityNotFoundException e) {
+                pendingToolSafId = null;
+                pendingToolSafKind = 0;
+                pendingToolSafExportBytes = null;
+                return "当前设备未找到系统文件导出面板。";
+            } catch (Throwable t) {
+                pendingToolSafId = null;
+                pendingToolSafKind = 0;
+                pendingToolSafExportBytes = null;
+                return "无法打开系统文件导出面板。";
+            }
+            return null;
+        }
+
+        @Override
+        public String openPolicySettings(String sessionGrantsJson) {
+            if (destroyed) {
+                return "页面已关闭。";
+            }
+            if (pendingPickId != null || pendingSaveId != null || pendingToolSafId != null
+                    || policySettingsOpen) {
+                return "已有文件操作或设置正在进行，请先完成当前操作。";
+            }
+            try {
+                Intent intent = new Intent(MainActivity.this, SettingsActivity.class);
+                intent.putExtra(SettingsActivity.EXTRA_FOCUS_POLICY, true);
+                intent.putExtra(SettingsActivity.EXTRA_SESSION_GRANTS_JSON,
+                        sessionGrantsJson == null ? "{}" : sessionGrantsJson);
+                policySettingsOpen = true;
+                startActivityForResult(intent, REQ_POLICY_SETTINGS);
+            } catch (Throwable t) {
+                policySettingsOpen = false;
+                return "无法打开原生设置页。";
+            }
+            return null;
+        }
+
+        @Override
+        public boolean isRuntimeReady() {
+            RuntimeClient client = runtimeClient;
+            return client != null && client.quickUnavailableMessage() == null;
+        }
+
+        @Override
+        public String runtimeUnavailableMessage() {
+            RuntimeClient client = runtimeClient;
+            if (client == null) {
+                return "Miuin Runtime 客户端尚未就绪，请稍后重试。";
+            }
+            return client.quickUnavailableMessage();
+        }
+
+        @Override
+        public void deliverSuccess(String id, String valueJson) {
+            String value = valueJson == null ? "{}" : valueJson;
+            deliverValidatedResult(id, "{\"ok\":true,\"value\":" + value + "}");
+        }
+
+        @Override
+        public void deliverError(String id, String message) {
+            deliverErrorResult(id, message);
         }
 
         @Override
@@ -1521,16 +1882,72 @@ public class MainActivity extends Activity {
 
         @Override
         public void executeBackground(Runnable task) {
-            linuxExecutor.execute(task);
+            if (!destroyed && task != null) {
+                toolExecutor.execute(task);
+            }
+        }
+
+        @Override
+        public ToolRequestController.Cancelable schedule(long delayMs, final Runnable task) {
+            final Runnable wrapper = new Runnable() {
+                @Override
+                public void run() {
+                    if (!destroyed && task != null) {
+                        task.run();
+                    }
+                }
+            };
+            mainHandler.postDelayed(wrapper, delayMs);
+            return new ToolRequestController.Cancelable() {
+                @Override
+                public void cancel() {
+                    mainHandler.removeCallbacks(wrapper);
+                }
+            };
         }
     }
 
-    private final class AndroidLinuxBackend implements LinuxApprovalController.LinuxBackend {
+    private final class AndroidWorkspaceTransport
+            implements ToolRequestController.WorkspaceTransport {
+        @Override
+        public String workspace(String id, String tool, String argsJson, int timeoutSeconds)
+                throws IOException {
+            RuntimeClient client = runtimeClient;
+            if (client == null) {
+                throw new RuntimeRemoteException("UNAVAILABLE",
+                        "Miuin Runtime 客户端尚未就绪，请稍后重试。");
+            }
+            return client.workspace(id, tool, argsJson, timeoutSeconds);
+        }
+
+        @Override
+        public void cancelWorkspace(String id) {
+            RuntimeClient client = runtimeClient;
+            if (client != null) {
+                try {
+                    client.cancelWorkspace(id);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private final class AndroidLegacyBackend implements ToolRequestController.LegacyLinuxBackend {
+        @Override
+        public String quickUnavailableMessage() {
+            RuntimeClient client = runtimeClient;
+            if (client == null) {
+                return "Miuin Runtime 客户端尚未就绪，请稍后重试。";
+            }
+            return client.quickUnavailableMessage();
+        }
+
         @Override
         public void ensureEnvironment() throws IOException {
             RuntimeClient client = runtimeClient;
             if (client == null) {
-                throw new RuntimeRemoteException("UNAVAILABLE", "Miuin Runtime 客户端尚未就绪。");
+                throw new RuntimeRemoteException("UNAVAILABLE",
+                        "Miuin Runtime 客户端尚未就绪，请稍后重试。");
             }
             client.ensureReadyForExecution();
         }
@@ -1539,7 +1956,8 @@ public class MainActivity extends Activity {
         public String runCommand(String command, int timeoutSeconds) throws IOException {
             RuntimeClient client = runtimeClient;
             if (client == null) {
-                throw new RuntimeRemoteException("UNAVAILABLE", "Miuin Runtime 客户端尚未就绪。");
+                throw new RuntimeRemoteException("UNAVAILABLE",
+                        "Miuin Runtime 客户端尚未就绪，请稍后重试。");
             }
             return client.runCommand(command, timeoutSeconds);
         }
