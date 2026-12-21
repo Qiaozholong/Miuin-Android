@@ -56,14 +56,21 @@ final class ModelClient {
 
     interface Listener {
         void onDelta(String text);
+        default void onReasoning(String text) { }
     }
 
     static final class Config {
         final String baseUrl;
         final String model;
         final int maxOutputTokens;
+        final ModelProfile profile;
 
         Config(String baseUrl, String model, int maxOutputTokens) {
+            this(baseUrl, model, maxOutputTokens, null);
+        }
+
+        Config(String baseUrl, String model, int maxOutputTokens, ModelProfile profile) {
+            this.profile = profile;
             this.baseUrl = baseUrl;
             this.model = model;
             this.maxOutputTokens = maxOutputTokens;
@@ -344,7 +351,15 @@ final class ModelClient {
         body.put("model", config.model.trim());
         body.put("messages", oaMessages);
         body.put("stream", Boolean.TRUE);
-        body.put("max_tokens", Integer.valueOf(ModelEndpoint.clampMaxTokens(config.maxOutputTokens)));
+        ModelProfile p = config.profile;
+        body.put(p != null && p.maxCompletionTokens ? "max_completion_tokens" : "max_tokens",
+                Integer.valueOf(ModelEndpoint.clampMaxTokens(config.maxOutputTokens)));
+        if (p != null) {
+            if (p.temperature != null) body.put("temperature", p.temperature);
+            if (p.topP != null) body.put("top_p", p.topP);
+            if (!p.reasoningEffort.isEmpty()) body.put("reasoning_effort", p.reasoningEffort);
+            if (p.includeUsage) body.put("stream_options", java.util.Collections.singletonMap("include_usage", true));
+        }
         if (!oaTools.isEmpty()) {
             body.put("tools", oaTools);
             body.put("tool_choice", "auto");
@@ -860,6 +875,8 @@ final class ModelClient {
             return;
         }
         Map<?, ?> delta = (Map<?, ?>) deltaObj;
+        Object reasoning = delta.get("reasoning_content");
+        if (reasoning instanceof String && listener != null) listener.onReasoning((String) reasoning);
         Object content = delta.get("content");
         if (content instanceof String) {
             String chunk = (String) content;

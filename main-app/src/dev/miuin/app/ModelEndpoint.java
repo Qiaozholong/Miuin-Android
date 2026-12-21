@@ -123,6 +123,10 @@ final class ModelEndpoint {
         return true;
     }
 
+    static int clampMaxTokensExtended(int value) {
+        return Math.max(64, Math.min(value, 65536));
+    }
+
     static int clampMaxTokens(int value) {
         if (value < 64) {
             return 64;

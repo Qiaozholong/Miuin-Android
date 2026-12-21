@@ -147,8 +147,136 @@ public class SettingsActivity extends Activity {
         super.onDestroy();
     }
 
+    private EditText profileName, temperature, topP, effort, priceIn, priceOut;
+    private CheckBox usage, completion;
+    private TextView stats;
+    private String editingId;
+    private void profiles(LinearLayout root) {
+        LinearLayout row=new LinearLayout(this);
+        addPresetButton(row,"切换配置",v->choose(false));
+        addPresetButton(row,"新增",v->{
+            if(testInFlight)return;
+            String id=java.util.UUID.randomUUID().toString().replace("-","").substring(0,16);
+            ProfileStore.save(this,new ModelProfile.Builder().id(id).name("新配置 "+(ProfileStore.ids(this).size()+1))
+                    .includeUsage(false).build());
+            activate(id);
+        });
+        addPresetButton(row,"删除",v->{
+            if(testInFlight)return;
+            if("legacy".equals(editingId)){showStatus("默认配置保留，可清除密钥。",true);return;}
+            final String id=editingId;
+            new AlertDialog.Builder(this).setTitle("删除当前配置及其密钥？")
+                    .setMessage("将切换回默认配置。").setNegativeButton("取消",null)
+                    .setPositiveButton("删除",(d,w)->{
+                        try { ProfileStore.remove(this,id);loadConfig(); }
+                        catch(Exception e){showStatus("删除未完成，请检查配置。",true);}
+                    }).show();
+        });
+        root.addView(row);
+        profileName=addField(root,"当前配置名称（切换前请保存）",InputType.TYPE_CLASS_TEXT,false);
+        stats=new TextView(this);stats.setTextColor(MUTED);root.addView(stats);
+        LinearLayout secondary=new LinearLayout(this);
+        addPresetButton(secondary,"选择摘要模型",v->choose(true));
+        addPresetButton(secondary,"获取模型列表",v->listModels());
+        root.addView(secondary);
+    }
+    private void activate(String id) {
+        ProfileStore.prefs(this).edit().putString("active",id).apply();
+        loadConfig();
+    }
+    private void choose(boolean summary) {
+        if(testInFlight)return;
+        java.util.List<String> ids=new java.util.ArrayList<>(ProfileStore.ids(this));
+        if(summary)ids.add(0,"");
+        String[] labels=new String[ids.size()];
+        for(int i=0;i<labels.length;i++){
+            String id=ids.get(i);
+            labels[i]=id.isEmpty()?"跟随当前模型":ProfileStore.options(this,id).name+" · "+
+                    ModelConfigStore.load(new ProfileStore(this,id)).model;
+        }
+        new AlertDialog.Builder(this).setTitle(summary?"手动生成摘要使用的配置":"切换配置，未保存的修改会丢失")
+                .setItems(labels,(d,i)->{
+                    if(summary){
+                        ProfileStore.prefs(this).edit().putString("summary",ids.get(i)).apply();
+                        renderStats();
+                    } else activate(ids.get(i));
+                }).show();
+    }
+    private void renderStats() {
+        android.content.SharedPreferences p=ProfileStore.prefs(this);
+        String sid=p.getString("summary","");
+        stats.setText("摘要模型 · "+(sid.isEmpty()?"跟随当前模型":ProfileStore.options(this,sid).name)
+                +"\n累计输入 "+p.getLong("in-"+editingId,0)+" / 输出 "+p.getLong("out-"+editingId,0)
+                +" tokens · 已计价估算 "+p.getString("cost-"+editingId,"—")
+                +"\n仅统计服务返回的完整用量。计价需填写两项单价。");
+    }
+    private void advanced(LinearLayout card) {
+        Button expand=new Button(this); expand.setText("高级参数与计价 ▾");card.addView(expand);
+        LinearLayout extra=new LinearLayout(this);extra.setOrientation(LinearLayout.VERTICAL);
+        extra.setVisibility(View.GONE);card.addView(extra);
+        expand.setOnClickListener(v->extra.setVisibility(extra.getVisibility()==View.GONE?View.VISIBLE:View.GONE));
+        int number=InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL;
+        temperature=addField(extra,"Temperature · 0–2（留空使用服务默认值）",number,false);
+        topP=addField(extra,"Top P · 0–1",number,false);
+        effort=addField(extra,"推理强度 reasoning_effort · 留空或 low / medium / high",InputType.TYPE_CLASS_TEXT,false);
+        completion=new CheckBox(this);completion.setText("使用 max_completion_tokens");completion.setTextColor(TEXT);extra.addView(completion);
+        usage=new CheckBox(this);usage.setText("请求流式用量（需服务支持）");usage.setTextColor(TEXT);extra.addView(usage);
+        priceIn=addField(extra,"百万输入 Token 单价",number,false);
+        priceOut=addField(extra,"百万输出 Token 单价",number,false);
+    }
+    private ModelProfile readOptions(){
+        return new ModelProfile.Builder().id(editingId).name(textOf(profileName))
+                .temperature(ModelProfile.parseUnit(textOf(temperature),0,2,"Temperature"))
+                .topP(ModelProfile.parseUnit(textOf(topP),0,1,"Top P")).reasoningEffort(textOf(effort))
+                .includeUsage(usage.isChecked()).maxCompletionTokens(completion.isChecked())
+                .inputPrice(ModelProfile.parsePrice(textOf(priceIn),"输入"))
+                .outputPrice(ModelProfile.parsePrice(textOf(priceOut),"输出")).build();
+    }
+    private void loadOptions(ModelProfile p) {
+        editingId=p.id;
+        profileName.setText(p.name);
+        temperature.setText(p.temperature==null?"":p.temperature.toString());
+        topP.setText(p.topP==null?"":p.topP.toString());
+        effort.setText(p.reasoningEffort);
+        completion.setChecked(p.maxCompletionTokens);
+        usage.setChecked(p.includeUsage);
+        priceIn.setText(p.inputPrice==null?"":p.inputPrice.toPlainString());
+        priceOut.setText(p.outputPrice==null?"":p.outputPrice.toPlainString());
+        renderStats();
+    }
+    private void listModels() {
+        if(testInFlight)return;
+        final String base;
+        try { base=ModelEndpoint.normalizeBaseUrl(textOf(baseUrlInput)); }
+        catch(IllegalArgumentException e){showStatus("请先填写有效的 HTTPS 地址。",true);return;}
+        final String typed=textOf(keyInput);
+        ModelConfigStore.Config config=ModelConfigStore.load(this);
+        if(typed.isEmpty() && (!config.hasKey || !config.baseUrl.equals(base))){
+            showStatus("请填写当前地址对应的密钥。",true);return;
+        }
+        new AlertDialog.Builder(this).setTitle("使用密钥获取模型列表？").setMessage(ModelDirectory.endpoint(base))
+                .setNegativeButton("取消",null).setPositiveButton("获取",(d,w)->{
+                    testInFlight=true;
+                    testExecutor.execute(()->{
+                        try {
+                            String key=typed.isEmpty()?ModelConfigStore.keyFor(this,config):typed;
+                            String[] names=ModelDirectory.fetch(base,key);
+                            runOnUiThread(()->{
+                                testInFlight=false;
+                                if(!destroyed && !isFinishing())new AlertDialog.Builder(this).setTitle("选择模型")
+                                        .setItems(names,(dialog,i)->modelInput.setText(names[i])).show();
+                            });
+                        } catch(Exception ex){
+                            runOnUiThread(()->{testInFlight=false;if(!destroyed)showStatus("模型列表不可用，请检查服务与密钥，或手动填写。",true);});
+                        }
+                    });
+                }).show();
+    }
+
+
     private void loadConfig() {
         ModelConfigStore.Config c = ModelConfigStore.load(this);
+        loadOptions(c.profile);
         baseUrlInput.setText(c.baseUrl);
         modelInput.setText(c.model);
         maxTokensInput.setText(String.valueOf(c.maxTokens));
@@ -187,6 +315,7 @@ public class SettingsActivity extends Activity {
         note.setTextSize(12);
         note.setPadding(0, dp(6), 0, dp(10));
         root.addView(note);
+        profiles(root);
 
         LinearLayout presetRow = new LinearLayout(this);
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -241,6 +370,7 @@ public class SettingsActivity extends Activity {
         enabledCheck.setPadding(0, dp(8), 0, dp(4));
         card.addView(enabledCheck);
 
+        advanced(card);
         Button saveBtn = new Button(this);
         saveBtn.setText("保存设置");
         saveBtn.setTextColor(BG);
@@ -881,8 +1011,10 @@ public class SettingsActivity extends Activity {
     private void performSave(String baseUrl, String model, int tokens, boolean enabled,
                              String key, boolean confirmKeyReuse) {
         try {
+            ModelProfile profile = readOptions();
             ModelConfigStore.save(this, baseUrl, model, tokens, enabled,
                     key.isEmpty() ? null : key, confirmKeyReuse);
+            ProfileStore.save(this, profile);
             keyInput.setText("");
             ModelConfigStore.Config c = ModelConfigStore.load(this);
             if (c.hasKey) {

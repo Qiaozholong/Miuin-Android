@@ -44,13 +44,15 @@ final class ModelConfigStore {
     private static final int MAX_KEY_LENGTH = 512;
 
     static final class Config {
+        final ModelProfile profile;
         final String baseUrl;
         final String model;
         final int maxTokens;
         final boolean enabled;
         final boolean hasKey;
 
-        Config(String baseUrl, String model, int maxTokens, boolean enabled, boolean hasKey) {
+        Config(String baseUrl, String model, int maxTokens, boolean enabled, boolean hasKey, ModelProfile profile) {
+            this.profile = profile;
             this.baseUrl = baseUrl == null ? "" : baseUrl;
             this.model = model == null ? "" : model;
             this.maxTokens = maxTokens;
@@ -63,6 +65,7 @@ final class ModelConfigStore {
     }
 
     private static Config readMetadata(Context context) {
+        context = ProfileStore.scope(context);
         String baseUrl = "";
         String model = "";
         int maxTokens = DEFAULT_MAX_TOKENS;
@@ -81,7 +84,8 @@ final class ModelConfigStore {
             }
         } catch (Throwable ignored) {
         }
-        return new Config(baseUrl, model, maxTokens, enabled, hasSecretFile(context));
+        return new Config(baseUrl, model, maxTokens, enabled, hasSecretFile(context),
+                ProfileStore.options(context, ProfileStore.scope(context).id));
     }
 
     private static boolean hasSecretFile(Context context) {
@@ -95,6 +99,22 @@ final class ModelConfigStore {
 
     static Config load(Context context) {
         return readMetadata(context);
+    }
+
+    static Config summaryConfig(Context context) {
+        String id = ProfileStore.prefs(context).getString("summary", "");
+        return id.isEmpty() ? null : readMetadata(new ProfileStore(context, id));
+    }
+
+    static ModelClient.Config clientConfig(Config c) {
+        return new ModelClient.Config(c.baseUrl, c.model, c.maxTokens, c.profile);
+    }
+
+    static synchronized String keyFor(Context context, Config expected) {
+        ProfileStore scope = new ProfileStore(context, expected.profile.id);
+        Config now = readMetadata(scope);
+        if (!now.baseUrl.equals(expected.baseUrl) || !now.model.equals(expected.model)) return null;
+        return readApiKey(scope);
     }
 
     static boolean isReady(Context context) {
@@ -115,7 +135,7 @@ final class ModelConfigStore {
      * stored secret. Throws {@link IllegalArgumentException} with a user-safe message on invalid
      * input; never includes key material in messages.
      */
-    static void save(Context context, String rawBaseUrl, String rawModel, int maxTokens,
+    static synchronized void save(Context context, String rawBaseUrl, String rawModel, int maxTokens,
                      boolean enabled, String newKey) {
         save(context, rawBaseUrl, rawModel, maxTokens, enabled, newKey, false);
     }
@@ -126,8 +146,9 @@ final class ModelConfigStore {
      * the previously stored API key with a changed Base URL. Without that confirmation a changed
      * endpoint with an existing key is rejected so the saved key is never silently forwarded.
      */
-    static void save(Context context, String rawBaseUrl, String rawModel, int maxTokens,
+    static synchronized void save(Context context, String rawBaseUrl, String rawModel, int maxTokens,
                      boolean enabled, String newKey, boolean confirmKeyReuseForNewEndpoint) {
+        context = ProfileStore.scope(context);
         String baseUrl = rawBaseUrl == null ? "" : rawBaseUrl.trim();
         String model = rawModel == null ? "" : rawModel.trim();
         int tokens = ModelEndpoint.clampMaxTokens(maxTokens);
@@ -210,7 +231,8 @@ final class ModelConfigStore {
         }
     }
 
-    static void clearKey(Context context) {
+    static synchronized void clearKey(Context context) {
+        context = ProfileStore.scope(context);
         try {
             context.deleteFile(SECRET_FILE);
         } catch (Throwable ignored) {
@@ -221,7 +243,8 @@ final class ModelConfigStore {
      * Decrypts the stored API key into memory for a single request. Returns {@code null} when no
      * key is stored or decryption fails (e.g. Keystore key invalidated).
      */
-    static String readApiKey(Context context) {
+    static synchronized String readApiKey(Context context) {
+        context = ProfileStore.scope(context);
         try {
             File file = new File(context.getFilesDir(), SECRET_FILE);
             if (!file.isFile()) {
@@ -243,10 +266,10 @@ final class ModelConfigStore {
             }
             KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
             ks.load(null);
-            if (!ks.containsAlias(KEY_ALIAS)) {
+            if (!ks.containsAlias(ProfileStore.alias(context))) {
                 return null;
             }
-            SecretKey key = (SecretKey) ks.getKey(KEY_ALIAS, null);
+            SecretKey key = (SecretKey) ks.getKey(ProfileStore.alias(context), null);
             if (key == null) {
                 return null;
             }
@@ -266,11 +289,11 @@ final class ModelConfigStore {
     private static byte[] encryptKey(Context context, String plainKey) throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
-        if (!ks.containsAlias(KEY_ALIAS)) {
+        if (!ks.containsAlias(ProfileStore.alias(context))) {
             KeyGenerator kg = KeyGenerator.getInstance(
                     KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
             KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
+                    ProfileStore.alias(context),
                     KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                     .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -281,7 +304,7 @@ final class ModelConfigStore {
             kg.init(spec);
             kg.generateKey();
         }
-        SecretKey key = (SecretKey) ks.getKey(KEY_ALIAS, null);
+        SecretKey key = (SecretKey) ks.getKey(ProfileStore.alias(context), null);
         if (key == null) {
             throw new IllegalStateException("keystore key unavailable");
         }
