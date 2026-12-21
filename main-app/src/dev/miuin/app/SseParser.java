@@ -12,10 +12,17 @@ final class SseParser {
 
     private final StringBuilder data = new StringBuilder();
     private boolean hasData = false;
+    private boolean firstLine = true;
 
     void feedLine(String line, Sink sink) {
         if (line == null) {
             return;
+        }
+        if (firstLine) {
+            firstLine = false;
+            if (line.startsWith("\uFEFF")) {
+                line = line.substring(1);
+            }
         }
         if (line.endsWith("\r")) {
             line = line.substring(0, line.length() - 1);

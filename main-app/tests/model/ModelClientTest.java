@@ -73,6 +73,10 @@ public final class ModelClientTest {
             testOversizedText(port, clientFactory);
             testCancellation(port, clientFactory);
             testEndpointNotOverridable(port, clientFactory, server);
+            testDeepSeekSseCompatibility(port, clientFactory, server);
+            testErrorStatusMapping(port, clientFactory);
+            testContentTypeSniffing(port, clientFactory);
+            testProbeConnection(port, clientFactory, server);
         } finally {
             server.stop();
         }
@@ -309,6 +313,7 @@ public final class ModelClientTest {
             msg = e.userMessage;
         }
         check(rejected && msg.contains("重定向"), "redirect must be rejected: " + msg);
+        check(msg.contains("HTTP 302"), "redirect error must include HTTP status: " + msg);
         check(server.redirectTargetRequests.get() == before,
                 "redirect target must never be contacted (no cross-origin credential leak)");
         check(!msg.contains("secret-redirect-key"), "error must not echo API key");
@@ -424,6 +429,218 @@ public final class ModelClientTest {
 
     // ---------------------------------------------------------------------
 
+    private static void testDeepSeekSseCompatibility(int port, SSLSocketFactory factory,
+                                                     TestServer server) throws Exception {
+        ModelClient client = new ModelClient(factory, null, 5000, 10000);
+        ModelClient.Config cfg = new ModelClient.Config(
+                "https://localhost:" + port + "/deepseek", "deepseek-flash", 256);
+        final StringBuilder streamed = new StringBuilder();
+        int before = server.requestCount.get();
+        ModelClient.Response resp = client.request(cfg, sampleRequest(null), "test-key-123",
+                new ModelClient.Listener() {
+                    @Override
+                    public void onDelta(String text) {
+                        streamed.append(text);
+                    }
+                }, null);
+        check(server.requestCount.get() == before + 1, "deepseek request reached configured endpoint once");
+        check("你好，DeepSeek".equals(resp.text), "deepseek SSE text assembled: " + resp.text);
+        check("你好，DeepSeek".equals(streamed.toString()), "deepseek SSE deltas delivered");
+        check(resp.toolCalls.size() == 1, "deepseek SSE tool call parsed");
+        ModelClient.ToolCall tc = resp.toolCalls.get(0);
+        check("call_ds".equals(tc.id), "deepseek tool call id");
+        check("get-hour".equals(tc.name), "hyphen tool name accepted: " + tc.name);
+        check("{\"zone\":\"local\"}".equals(tc.argsJson), "deepseek tool args: " + tc.argsJson);
+        check(resp.inputTokens == 5 && resp.outputTokens == 3 && resp.usageComplete, "deepseek usage parsed");
+        check("stop".equals(resp.finishReason), "deepseek finish_reason preserved");
+        Map<String, Object> sent = MiniJson.parseObject(TestServer.lastBody.get());
+        check("deepseek-flash".equals(sent.get("model")), "deepseek model sent");
+        check(Boolean.TRUE.equals(sent.get("stream")), "chat request remains streaming");
+        check(TestServer.lastAuth.get().equals("Bearer test-key-123"), "deepseek auth header");
+
+        String hyphenToolReq = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                + "\"tools\":[{\"name\":\"get-hour\",\"description\":\"d\","
+                + "\"parameters\":{\"type\":\"object\",\"properties\":{}}}]}";
+        Map<String, Object> built = ModelClient.buildOpenAiRequest(hyphenToolReq, cfg);
+        List<?> builtTools = (List<?>) built.get("tools");
+        Map<?, ?> builtFn = (Map<?, ?>) ((Map<?, ?>) builtTools.get(0)).get("function");
+        check("get-hour".equals(builtFn.get("name")), "request tool name with hyphen accepted");
+        pass("DeepSeek-compatible SSE (BOM/CRLF/reasoning/null content/usage/hyphen tool) and request");
+    }
+
+    private static void testErrorStatusMapping(int port, SSLSocketFactory factory) throws Exception {
+        ModelClient client = new ModelClient(factory, null, 5000, 10000);
+        int[] codes = new int[] {400, 401, 402, 403, 404, 422, 429, 500};
+        for (int i = 0; i < codes.length; i++) {
+            int code = codes[i];
+            ModelClient.Config cfg = new ModelClient.Config(
+                    "https://localhost:" + port + "/status" + code, "test-model", 256);
+            boolean rejected = false;
+            String msg = "";
+            try {
+                client.request(cfg, sampleRequest(null), "test-key-123", null, null);
+            } catch (ModelClient.ModelException e) {
+                rejected = true;
+                msg = e.userMessage;
+            }
+            check(rejected, "HTTP " + code + " must be rejected");
+            check(msg.contains("HTTP " + code), "HTTP " + code + " included in message: " + msg);
+            check(msg.contains("模型"), "safe Chinese message for HTTP " + code + ": " + msg);
+            check(!msg.contains("PROVIDER_SECRET_BODY_MARKER"), "response body never echoed: " + msg);
+            check(!msg.contains("test-key-123"), "API key never echoed: " + msg);
+        }
+        String[] errorPaths = new String[] {"/error200", "/errorsse"};
+        for (int i = 0; i < errorPaths.length; i++) {
+            ModelClient.Config cfg = new ModelClient.Config(
+                    "https://localhost:" + port + errorPaths[i], "test-model", 256);
+            boolean rejected = false;
+            String msg = "";
+            try {
+                client.request(cfg, sampleRequest(null), "test-key-123", null, null);
+            } catch (ModelClient.ModelException e) {
+                rejected = true;
+                msg = e.userMessage;
+            }
+            check(rejected, "HTTP 200 error body must be rejected: " + errorPaths[i]);
+            check(msg.contains("HTTP 200"), "HTTP 200 error includes status: " + msg);
+            check(!msg.contains("PROVIDER_SECRET_BODY_MARKER"), "error body not echoed: " + msg);
+            check(!msg.contains("test-key-123"), "key not echoed: " + msg);
+        }
+        boolean badJsonRejected = false;
+        String badJsonMsg = "";
+        try {
+            client.request(new ModelClient.Config(
+                    "https://localhost:" + port + "/badjson", "test-model", 256),
+                    sampleRequest(null), "test-key-123", null, null);
+        } catch (ModelClient.ModelException e) {
+            badJsonRejected = true;
+            badJsonMsg = e.userMessage;
+        }
+        check(badJsonRejected && badJsonMsg.contains("HTTP 200"),
+                "malformed 200 JSON error includes HTTP code: " + badJsonMsg);
+        check(!badJsonMsg.contains("PROVIDER_SECRET_BODY_MARKER")
+                && !badJsonMsg.contains("test-key-123"), "malformed JSON error has no echo");
+        pass("error status mapping includes HTTP code, safe Chinese, no response/key echo");
+    }
+
+    private static void testContentTypeSniffing(int port, SSLSocketFactory factory) throws Exception {
+        ModelClient client = new ModelClient(factory, null, 5000, 10000);
+        ModelClient.Config sseAsJson = new ModelClient.Config(
+                "https://localhost:" + port + "/ctjson-sse", "test-model", 256);
+        ModelClient.Response r1 = client.request(sseAsJson, sampleRequest(null), "test-key-123", null, null);
+        check("mismatch".equals(r1.text), "SSE body with application/json content-type parsed: " + r1.text);
+        ModelClient.Config jsonAsText = new ModelClient.Config(
+                "https://localhost:" + port + "/cttext-json", "test-model", 256);
+        ModelClient.Response r2 = client.request(jsonAsText, sampleRequest(null), "test-key-123", null, null);
+        check("text-json".equals(r2.text), "JSON body with text/plain content-type parsed: " + r2.text);
+        pass("content-type sniffing handles SSE/JSON mismatches");
+    }
+
+    private static void testProbeConnection(int port, SSLSocketFactory factory, TestServer server)
+            throws Exception {
+        ModelClient client = new ModelClient(factory, null, 5000, 10000);
+        ModelClient.Config cfg = new ModelClient.Config(
+                "https://localhost:" + port + "/probe", "deepseek-flash", 256);
+        try {
+            Map<String, Object> built = MiniJson.parseObject(ModelClient.buildProbeRequestJson(cfg));
+            check("deepseek-flash".equals(built.get("model")), "probe request model");
+            check(Boolean.FALSE.equals(built.get("stream")), "probe request non-streaming");
+            check(!built.containsKey("tools"), "probe request has no tools");
+            List<?> msgs = (List<?>) built.get("messages");
+            check(msgs.size() == 1, "probe request has single message/no history");
+            Map<?, ?> msg = (Map<?, ?>) msgs.get(0);
+            check("user".equals(msg.get("role")), "probe message role user");
+            check(ModelClient.PROBE_PROMPT.equals(msg.get("content")), "probe fixed hello prompt");
+            check(built.get("max_tokens") instanceof Number
+                    && ((Number) built.get("max_tokens")).intValue() <= 32, "probe short max_tokens");
+        } catch (ModelClient.ModelException e) {
+            throw new AssertionError("unexpected probe build error: " + e.userMessage);
+        }
+        boolean badModelRejected = false;
+        try {
+            ModelClient.buildProbeRequestJson(new ModelClient.Config(
+                    "https://localhost:" + port + "/probe", "bad name", 64));
+        } catch (ModelClient.ModelException e) {
+            badModelRejected = true;
+        }
+        check(badModelRejected, "probe rejects invalid model name");
+
+        int before = TestServer.probeRequestCount.get();
+        ModelClient.Response resp = client.probe(cfg, "probe-secret-key", null);
+        check(resp != null, "probe returned response");
+        check(TestServer.probeRequestCount.get() == before + 1,
+                "probe issued exactly one HTTP request");
+        check("Bearer probe-secret-key".equals(TestServer.lastProbeAuth.get()), "probe auth header");
+        Map<String, Object> sent = MiniJson.parseObject(TestServer.lastProbeBody.get());
+        check("deepseek-flash".equals(sent.get("model")), "probe sent configured model");
+        check(Boolean.FALSE.equals(sent.get("stream")), "probe sent stream=false");
+        check(!sent.containsKey("tools"), "probe sent no tool definitions");
+        List<?> sentMsgs = (List<?>) sent.get("messages");
+        check(sentMsgs.size() == 1, "probe sent no prior messages");
+        Map<?, ?> sentMsg = (Map<?, ?>) sentMsgs.get(0);
+        check("user".equals(sentMsg.get("role"))
+                && ModelClient.PROBE_PROMPT.equals(sentMsg.get("content")),
+                "probe sent fixed hello prompt only");
+
+        int targetBefore = server.probeTargetRequests.get();
+        boolean redirectRejected = false;
+        String redirectMsg = "";
+        try {
+            client.probe(new ModelClient.Config(
+                    "https://localhost:" + port + "/proberedirect", "deepseek-flash", 256),
+                    "probe-secret-key", null);
+        } catch (ModelClient.ModelException e) {
+            redirectRejected = true;
+            redirectMsg = e.userMessage;
+        }
+        check(redirectRejected && redirectMsg.contains("HTTP 302") && redirectMsg.contains("重定向"),
+                "probe rejects redirect with HTTP code: " + redirectMsg);
+        check(server.probeTargetRequests.get() == targetBefore,
+                "probe never contacts redirect target");
+        check(!redirectMsg.contains("probe-secret-key"), "probe redirect error no key echo");
+
+        boolean authRejected = false;
+        String authMsg = "";
+        try {
+            client.probe(new ModelClient.Config(
+                    "https://localhost:" + port + "/probeauth", "deepseek-flash", 256),
+                    "probe-secret-key", null);
+        } catch (ModelClient.ModelException e) {
+            authRejected = true;
+            authMsg = e.userMessage;
+        }
+        check(authRejected && authMsg.contains("HTTP 401") && authMsg.contains("鉴权失败"),
+                "probe 401 mapped safely: " + authMsg);
+        check(!authMsg.contains("PROVIDER_SECRET_BODY_MARKER") && !authMsg.contains("probe-secret-key"),
+                "probe 401 never echoes response or key");
+
+        boolean error200Rejected = false;
+        String error200Msg = "";
+        try {
+            client.probe(new ModelClient.Config(
+                    "https://localhost:" + port + "/probeerror", "deepseek-flash", 256),
+                    "probe-secret-key", null);
+        } catch (ModelClient.ModelException e) {
+            error200Rejected = true;
+            error200Msg = e.userMessage;
+        }
+        check(error200Rejected && error200Msg.contains("HTTP 200"),
+                "probe HTTP 200 error body rejected with status: " + error200Msg);
+        check(!error200Msg.contains("PROVIDER_SECRET_BODY_MARKER")
+                && !error200Msg.contains("probe-secret-key"), "probe error no response/key echo");
+
+        boolean missingKeyRejected = false;
+        try {
+            client.probe(cfg, "", null);
+        } catch (ModelClient.ModelException e) {
+            missingKeyRejected = e.userMessage.contains("API Key");
+        }
+        check(missingKeyRejected, "probe requires API key");
+        pass("native test-connection probe: single short fixed hello request, no tools/history/redirect");
+    }
+
+    // ---------------------------------------------------------------------
+
     private static SSLContext buildServerContext(String path, String pass) throws Exception {
         KeyStore ks = KeyStore.getInstance("PKCS12");
         try (FileInputStream in = new FileInputStream(path)) {
@@ -462,7 +679,11 @@ public final class ModelClientTest {
         static final AtomicReference<String> lastAuth = new AtomicReference<String>("");
         static final AtomicReference<String> lastBody = new AtomicReference<String>("");
         static final AtomicInteger requestCount = new AtomicInteger(0);
+        static final AtomicReference<String> lastProbeAuth = new AtomicReference<String>("");
+        static final AtomicReference<String> lastProbeBody = new AtomicReference<String>("");
+        static final AtomicInteger probeRequestCount = new AtomicInteger(0);
         final AtomicInteger redirectTargetRequests = new AtomicInteger(0);
+        final AtomicInteger probeTargetRequests = new AtomicInteger(0);
 
         private final HttpsServer server;
         private final ExecutorService executor = Executors.newCachedThreadPool();
@@ -573,6 +794,108 @@ public final class ModelClientTest {
                     ex.close();
                 }
             });
+            server.createContext("/deepseek/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    String sse = "\uFEFF"
+                            + "data: {\"id\":\"ds1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"思考\"}}]}\r\n\r\n"
+                            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n"
+                            + ": keep-alive\r\n\r\n"
+                            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"，DeepSeek\"}}]}\r\n\r\n"
+                            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ds\",\"type\":\"function\",\"function\":{\"name\":\"get-hour\",\"arguments\":\"{\\\"zone\\\":\\\"local\\\"}\"}}]}}]}\r\n\r\n"
+                            + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n"
+                            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\r\n\r\n"
+                            + "data: [DONE]";
+                    sendRaw(ex, 200, "text/event-stream;charset=UTF-8", sse);
+                }
+            });
+            int[] statusCodes = new int[] {400, 401, 402, 403, 404, 422, 429, 500};
+            for (int i = 0; i < statusCodes.length; i++) {
+                final int statusCode = statusCodes[i];
+                server.createContext("/status" + statusCode + "/chat/completions", new Handler() {
+                    @Override
+                    void respond(HttpExchange ex, String auth) throws IOException {
+                        sendJson(ex, statusCode,
+                                "{\"error\":{\"message\":\"PROVIDER_SECRET_BODY_MARKER\"}}");
+                    }
+                });
+            }
+            server.createContext("/error200/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    sendJson(ex, 200,
+                            "{\"error\":{\"message\":\"PROVIDER_SECRET_BODY_MARKER\"}}");
+                }
+            });
+            server.createContext("/errorsse/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    sendSse(ex, "data: {\"error\":{\"message\":\"PROVIDER_SECRET_BODY_MARKER\"}}\n\n");
+                }
+            });
+            server.createContext("/ctjson-sse/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    sendRaw(ex, 200, "application/json; charset=utf-8",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"mismatch\"}}]}\n\n"
+                                    + "data: [DONE]\n\n");
+                }
+            });
+            server.createContext("/cttext-json/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    sendRaw(ex, 200, "text/plain; charset=utf-8",
+                            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"text-json\"},"
+                                    + "\"finish_reason\":\"stop\"}]}");
+                }
+            });
+            server.createContext("/badjson/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    sendRaw(ex, 200, "application/json; charset=utf-8",
+                            "not-json PROVIDER_SECRET_BODY_MARKER");
+                }
+            });
+            server.createContext("/probe/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    probeRequestCount.incrementAndGet();
+                    lastProbeAuth.set(auth == null ? "" : auth);
+                    lastProbeBody.set(Handler.lastRequestBody.get());
+                    sendJson(ex, 200,
+                            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"你好！\"},"
+                                    + "\"finish_reason\":\"stop\"}]}");
+                }
+            });
+            server.createContext("/probeauth/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    sendJson(ex, 401,
+                            "{\"error\":{\"message\":\"PROVIDER_SECRET_BODY_MARKER\"}}");
+                }
+            });
+            server.createContext("/probeerror/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    sendJson(ex, 200,
+                            "{\"error\":{\"message\":\"PROVIDER_SECRET_BODY_MARKER\"}}");
+                }
+            });
+            server.createContext("/proberedirect/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    ex.getResponseHeaders().add("Location", "/probetarget/chat/completions");
+                    ex.sendResponseHeaders(302, -1);
+                    ex.close();
+                }
+            });
+            server.createContext("/probetarget/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    probeTargetRequests.incrementAndGet();
+                    sendJson(ex, 200, "{}");
+                }
+            });
         }
 
         void start() {
@@ -589,18 +912,25 @@ public final class ModelClientTest {
         }
 
         abstract static class Handler implements HttpHandler {
+            static final AtomicReference<String> lastRequestBody =
+                    new AtomicReference<String>("");
+
             @Override
             public void handle(HttpExchange ex) throws IOException {
                 String auth = ex.getRequestHeaders().getFirst("Authorization");
                 String body = readAll(ex.getRequestBody());
-                if ("/sse/chat/completions".equals(ex.getRequestURI().getPath())) {
+                lastRequestBody.set(body);
+                String path = ex.getRequestURI().getPath();
+                if ("/sse/chat/completions".equals(path)
+                        || "/deepseek/chat/completions".equals(path)) {
                     requestCount.incrementAndGet();
                     lastAuth.set(auth == null ? "" : auth);
                     lastBody.set(body);
                 }
                 if (!"Bearer test-key-123".equals(auth)
                         && !"Bearer bad-secret-key".equals(auth)
-                        && !"Bearer secret-redirect-key".equals(auth)) {
+                        && !"Bearer secret-redirect-key".equals(auth)
+                        && !"Bearer probe-secret-key".equals(auth)) {
                     sendJson(ex, 401, "{\"error\":\"bad auth\"}");
                     return;
                 }
@@ -610,9 +940,14 @@ public final class ModelClientTest {
             abstract void respond(HttpExchange ex, String auth) throws IOException;
 
             void sendSse(HttpExchange ex, String sse) throws IOException {
-                ex.getResponseHeaders().add("Content-Type", "text/event-stream; charset=utf-8");
-                byte[] bytes = sse.getBytes(StandardCharsets.UTF_8);
-                ex.sendResponseHeaders(200, bytes.length);
+                sendRaw(ex, 200, "text/event-stream; charset=utf-8", sse);
+            }
+
+            void sendRaw(HttpExchange ex, int statusCode, String contentType, String body)
+                    throws IOException {
+                ex.getResponseHeaders().add("Content-Type", contentType);
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(statusCode, bytes.length);
                 OutputStream out = ex.getResponseBody();
                 out.write(bytes);
                 out.close();

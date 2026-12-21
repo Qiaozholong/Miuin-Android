@@ -117,6 +117,17 @@ final class ModelConfigStore {
      */
     static void save(Context context, String rawBaseUrl, String rawModel, int maxTokens,
                      boolean enabled, String newKey) {
+        save(context, rawBaseUrl, rawModel, maxTokens, enabled, newKey, false);
+    }
+
+    /**
+     * Same as {@link #save(Context, String, String, int, boolean, String)} but when
+     * {@code confirmKeyReuseForNewEndpoint} is true the caller has explicitly confirmed reusing
+     * the previously stored API key with a changed Base URL. Without that confirmation a changed
+     * endpoint with an existing key is rejected so the saved key is never silently forwarded.
+     */
+    static void save(Context context, String rawBaseUrl, String rawModel, int maxTokens,
+                     boolean enabled, String newKey, boolean confirmKeyReuseForNewEndpoint) {
         String baseUrl = rawBaseUrl == null ? "" : rawBaseUrl.trim();
         String model = rawModel == null ? "" : rawModel.trim();
         int tokens = ModelEndpoint.clampMaxTokens(maxTokens);
@@ -130,6 +141,25 @@ final class ModelConfigStore {
         if (!model.isEmpty() && !ModelEndpoint.isValidModelName(model)) {
             throw new IllegalArgumentException("模型名称无效（不能包含空白或路径字符，最多 128 字符）。");
         }
+        if (!replacingKey && !baseUrl.isEmpty() && willHaveKey
+                && !confirmKeyReuseForNewEndpoint) {
+            String oldBaseUrl = "";
+            try {
+                File file = new File(context.getFilesDir(), CONFIG_FILE);
+                if (file.isFile()) {
+                    byte[] data = readFileBounded(file, MAX_CONFIG_BYTES);
+                    if (data != null) {
+                        oldBaseUrl = new JSONObject(new String(data, StandardCharsets.UTF_8))
+                                .optString("baseUrl", "");
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (ModelConfigPolicy.endpointsDiffer(oldBaseUrl, baseUrl)) {
+                throw new IllegalArgumentException(
+                        "服务地址已变更，沿用已保存的 API Key 需要明确确认，或请输入新的 API Key。");
+            }
+        }
         if (enabled) {
             if (baseUrl.isEmpty()) {
                 throw new IllegalArgumentException("启用模型服务前必须填写 HTTPS Base URL。");
@@ -142,6 +172,7 @@ final class ModelConfigStore {
             }
         }
         if (replacingKey) {
+            newKey = newKey.trim();
             validateKey(newKey);
             try {
                 byte[] encrypted = encryptKey(context, newKey);
@@ -163,7 +194,7 @@ final class ModelConfigStore {
         }
     }
 
-    private static void validateKey(String key) {
+    static void validateKey(String key) {
         if (key == null) {
             throw new IllegalArgumentException("API Key 无效。");
         }

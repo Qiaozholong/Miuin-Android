@@ -50,6 +50,9 @@ final class ModelClient {
     static final int MAX_SSE_CHARS = 2 * 1024 * 1024;
     static final int MAX_NON_SSE_BYTES = 256 * 1024;
     static final int MAX_LINE_CHARS = 64 * 1024;
+    static final String PROBE_PROMPT = "你好";
+    static final int PROBE_MAX_TOKENS = 16;
+    private static final String TOOL_NAME_PATTERN = "^[A-Za-z0-9_-]{1,64}$";
 
     interface Listener {
         void onDelta(String text);
@@ -314,7 +317,7 @@ final class ModelClient {
                 }
                 Map<?, ?> t = (Map<?, ?>) tObj;
                 String name = requireString(t.get("name"), "模型工具名称无效。");
-                if (!name.matches("^[A-Za-z0-9_]{1,64}$")) {
+                if (!name.matches(TOOL_NAME_PATTERN)) {
                     throw new ModelException("模型工具名称无效。");
                 }
                 Object descObj = t.get("description");
@@ -399,6 +402,7 @@ final class ModelClient {
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("Accept", "text/event-stream, application/json");
+            conn.setRequestProperty("Accept-Encoding", "identity");
             conn.setRequestProperty("Authorization", "Bearer " + apiKey);
             conn.setFixedLengthStreamingMode(bodyBytes.length);
             if (token != null && !token.attach(conn)) {
@@ -428,20 +432,20 @@ final class ModelClient {
             String lowerType = contentType == null ? "" : contentType.toLowerCase(java.util.Locale.ROOT);
             Response response;
             if (lowerType.contains("text/event-stream")) {
-                response = readSse(conn.getInputStream(), listener, token);
+                response = readSse(conn.getInputStream(), listener, token, code);
             } else {
                 InputStream in = conn.getInputStream();
                 String rawBody = readBoundedUtf8(in, MAX_NON_SSE_BYTES);
                 if (rawBody == null) {
                     throw new ModelException("模型响应超过大小限制。");
                 }
-                if (lowerType.contains("json")) {
-                    response = parseNonSse(rawBody);
-                } else if (rawBody.trim().startsWith("data:")) {
+                String trimmedBody = rawBody.trim();
+                if (trimmedBody.startsWith("data:") || trimmedBody.startsWith("event:")
+                        || trimmedBody.startsWith(":")) {
                     response = readSse(new java.io.ByteArrayInputStream(
-                            rawBody.getBytes(StandardCharsets.UTF_8)), listener, token);
+                            rawBody.getBytes(StandardCharsets.UTF_8)), listener, token, code);
                 } else {
-                    response = parseNonSse(rawBody);
+                    response = parseNonSse(rawBody, code);
                 }
             }
             return response;
@@ -478,12 +482,209 @@ final class ModelClient {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Connection probe ("测试连接" button)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Builds the fixed probe request body used by the native "测试连接" button: one user
+     * message with a fixed hello prompt, no tools, no prior messages, non-streaming, short output.
+     */
+    static String buildProbeRequestJson(Config config) throws ModelException {
+        if (config == null) {
+            throw new ModelException("模型配置无效。");
+        }
+        try {
+            ModelEndpoint.buildChatCompletionsUrl(config.baseUrl);
+        } catch (IllegalArgumentException e) {
+            throw new ModelException(e.getMessage());
+        }
+        if (!ModelEndpoint.isValidModelName(config.model)) {
+            throw new ModelException("模型名称无效，请在设置中检查模型名称。");
+        }
+        Map<String, Object> message = new LinkedHashMap<String, Object>();
+        message.put("role", "user");
+        message.put("content", PROBE_PROMPT);
+        List<Object> messages = new ArrayList<Object>();
+        messages.add(message);
+        Map<String, Object> body = new LinkedHashMap<String, Object>();
+        body.put("model", config.model.trim());
+        body.put("messages", messages);
+        body.put("stream", Boolean.FALSE);
+        body.put("max_tokens", Integer.valueOf(PROBE_MAX_TOKENS));
+        return MiniJson.stringify(body);
+    }
+
+    /**
+     * Issues exactly one short Chat Completions request for connection testing: fixed hello
+     * prompt only, no tool definitions, no prior messages, no redirect following, no retries.
+     * Errors are sanitized Chinese messages that include the HTTP status where applicable and
+     * never echo the provider response body or API key.
+     */
+    Response probe(Config config, String apiKey, CancelToken token)
+            throws ModelException, CancelledException {
+        if (apiKey == null || apiKey.isEmpty()) {
+            throw new ModelException("尚未配置模型服务 API Key。");
+        }
+        String bodyJson = buildProbeRequestJson(config);
+        String endpoint;
+        try {
+            endpoint = ModelEndpoint.buildChatCompletionsUrl(config.baseUrl);
+        } catch (IllegalArgumentException e) {
+            throw new ModelException(e.getMessage());
+        }
+        byte[] bodyBytes = bodyJson.getBytes(StandardCharsets.UTF_8);
+        HttpsURLConnection conn = null;
+        try {
+            URL url = new URL(endpoint);
+            java.net.URLConnection raw = url.openConnection();
+            if (!(raw instanceof HttpsURLConnection)) {
+                throw new ModelException("模型服务端点必须使用 HTTPS。");
+            }
+            conn = (HttpsURLConnection) raw;
+            if (sslSocketFactory != null) {
+                conn.setSSLSocketFactory(sslSocketFactory);
+            }
+            if (hostnameVerifier != null) {
+                conn.setHostnameVerifier(hostnameVerifier);
+            }
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setRequestMethod("POST");
+            conn.setUseCaches(false);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+            conn.setFixedLengthStreamingMode(bodyBytes.length);
+            if (token != null && !token.attach(conn)) {
+                throw new CancelledException();
+            }
+            OutputStream out = conn.getOutputStream();
+            try {
+                out.write(bodyBytes);
+                out.flush();
+            } finally {
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (token != null && token.isCancelled()) {
+                throw new CancelledException();
+            }
+            int code = conn.getResponseCode();
+            if (code >= 300 && code < 400) {
+                throw new ModelException("模型服务返回重定向（HTTP " + code + "），已拒绝跟随以保护凭据。");
+            }
+            if (code < 200 || code >= 300) {
+                throw new ModelException(mapHttpError(code));
+            }
+            String contentType = conn.getContentType();
+            String lowerType = contentType == null ? "" : contentType.toLowerCase(java.util.Locale.ROOT);
+            if (lowerType.contains("text/event-stream")) {
+                return readSse(conn.getInputStream(), null, token, code);
+            }
+            String rawBody = readBoundedUtf8(conn.getInputStream(), MAX_NON_SSE_BYTES);
+            if (rawBody == null) {
+                throw new ModelException("模型响应超过大小限制。");
+            }
+            String trimmed = rawBody.trim();
+            if (trimmed.startsWith("data:") || trimmed.startsWith("event:")
+                    || trimmed.startsWith(":")) {
+                return readSse(new java.io.ByteArrayInputStream(
+                        rawBody.getBytes(StandardCharsets.UTF_8)), null, token, code);
+            }
+            return parseProbeResponse(rawBody, code);
+        } catch (ModelException e) {
+            throw e;
+        } catch (CancelledException e) {
+            throw e;
+        } catch (SocketTimeoutException e) {
+            if (token != null && token.isCancelled()) {
+                throw new CancelledException();
+            }
+            throw new ModelException("模型服务响应超时，请稍后重试。");
+        } catch (SSLException e) {
+            throw new ModelException("模型服务 TLS 校验失败，请检查证书与服务地址。");
+        } catch (UnknownHostException e) {
+            throw new ModelException("无法解析模型服务主机名，请检查 Base URL。");
+        } catch (IOException e) {
+            if (token != null && token.isCancelled()) {
+                throw new CancelledException();
+            }
+            throw new ModelException("无法连接模型服务，请检查网络与 Base URL。");
+        } catch (MiniJson.JsonException e) {
+            throw new ModelException("模型服务返回了无效的数据格式。");
+        } finally {
+            if (token != null) {
+                token.detach();
+            }
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static Response parseProbeResponse(String rawBody, int httpCode)
+            throws ModelException {
+        Map<String, Object> obj;
+        try {
+            obj = MiniJson.parseObject(rawBody);
+        } catch (MiniJson.JsonException e) {
+            throw new ModelException("模型服务返回了无效的数据格式（HTTP " + httpCode + "）。");
+        }
+        if (obj.get("error") != null) {
+            throw new ModelException("模型服务返回错误（HTTP " + httpCode
+                    + "），请检查 Base URL、模型名称与 API Key。");
+        }
+        Object choicesObj = obj.get("choices");
+        if (!(choicesObj instanceof List) || ((List<?>) choicesObj).isEmpty()) {
+            throw new ModelException("模型服务响应格式无效（HTTP " + httpCode + "）。");
+        }
+        Object firstObj = ((List<?>) choicesObj).get(0);
+        if (!(firstObj instanceof Map)) {
+            throw new ModelException("模型服务响应格式无效（HTTP " + httpCode + "）。");
+        }
+        Map<?, ?> choice = (Map<?, ?>) firstObj;
+        Object messageObj = choice.get("message");
+        if (!(messageObj instanceof Map)) {
+            messageObj = choice.get("delta");
+        }
+        if (!(messageObj instanceof Map)) {
+            throw new ModelException("模型服务响应格式无效（HTTP " + httpCode + "）。");
+        }
+        Map<?, ?> message = (Map<?, ?>) messageObj;
+        Object content = message.get("content");
+        String text = content instanceof String ? (String) content : "";
+        Object fr = choice.get("finish_reason");
+        return new Response(text, new ArrayList<ToolCall>(), 0, 0, false,
+                fr instanceof String ? (String) fr : "");
+    }
+
     private static String mapHttpError(int code) {
+        if (code == 400) {
+            return "模型服务请求无效（HTTP 400），请检查模型名称与请求内容。";
+        }
         if (code == 401 || code == 403) {
-            return "模型服务鉴权失败，请检查设置中的 API Key 与模型权限。";
+            return "模型服务鉴权失败（HTTP " + code + "），请检查设置中的 API Key 与模型权限。";
+        }
+        if (code == 402) {
+            return "模型服务账户余额不足（HTTP 402），请检查服务商账户状态。";
         }
         if (code == 404) {
             return "模型服务端点不存在（HTTP 404），请检查 Base URL 与模型名称。";
+        }
+        if (code == 413) {
+            return "模型请求内容过大（HTTP 413），请缩短输入后重试。";
+        }
+        if (code == 422) {
+            return "模型请求参数无效（HTTP 422），请检查模型名称与请求内容。";
         }
         if (code == 429) {
             return "模型服务限流（HTTP 429），请稍后重试。";
@@ -516,7 +717,8 @@ final class ModelClient {
     // SSE streaming
     // -------------------------------------------------------------------------
 
-    private Response readSse(InputStream in, final Listener listener, final CancelToken token)
+    private Response readSse(InputStream in, final Listener listener, final CancelToken token,
+                             final int httpCode)
             throws ModelException, CancelledException, IOException, MiniJson.JsonException {
         final StringBuilder text = new StringBuilder();
         final TreeMap<Integer, ToolCallAccum> calls = new TreeMap<Integer, ToolCallAccum>();
@@ -539,13 +741,14 @@ final class ModelClient {
                 }
                 try {
                     applyStreamEvent(data, text, calls, usage, usageComplete, finishReason,
-                            listener, token);
+                            listener, token, httpCode);
                 } catch (ModelException e) {
                     streamError[0] = e;
                 } catch (CancelledException e) {
                     streamError[0] = new ModelException("已取消本次模型请求。");
                 } catch (MiniJson.JsonException e) {
-                    streamError[0] = new ModelException("模型服务返回了无效的数据格式。");
+                    streamError[0] = new ModelException(
+                            "模型服务返回了无效的数据格式（HTTP " + httpCode + "）。");
                 }
             }
         };
@@ -586,7 +789,7 @@ final class ModelClient {
         if (token != null && token.isCancelled()) {
             throw new CancelledException();
         }
-        return finalizeResponse(text.toString(), calls, usage, usageComplete, finishReason);
+        return finalizeResponse(text.toString(), calls, usage, usageComplete, finishReason, httpCode);
     }
 
     private static String readLineBounded(BufferedReader reader)
@@ -615,12 +818,16 @@ final class ModelClient {
                                          TreeMap<Integer, ToolCallAccum> calls,
                                          int[] usage, boolean[] usageComplete,
                                          String[] finishReason, Listener listener,
-                                         CancelToken token)
+                                         CancelToken token, int httpCode)
             throws ModelException, CancelledException, MiniJson.JsonException {
         if (token != null && token.isCancelled()) {
             throw new CancelledException();
         }
         Map<String, Object> obj = MiniJson.parseObject(data);
+        if (obj.get("error") != null) {
+            throw new ModelException("模型服务返回错误（HTTP " + httpCode
+                    + "），请检查 Base URL、模型名称与 API Key。");
+        }
         Object usageObj = obj.get("usage");
         if (usageObj instanceof Map) {
             Map<?, ?> u = (Map<?, ?>) usageObj;
@@ -721,13 +928,23 @@ final class ModelClient {
         }
     }
 
-    private static Response parseNonSse(String rawBody) throws ModelException, MiniJson.JsonException {
+    private static Response parseNonSse(String rawBody, int httpCode)
+            throws ModelException, MiniJson.JsonException {
         StringBuilder text = new StringBuilder();
         TreeMap<Integer, ToolCallAccum> calls = new TreeMap<Integer, ToolCallAccum>();
         int[] usage = new int[]{0, 0};
         boolean[] usageComplete = new boolean[]{false};
         String[] finishReason = new String[]{""};
-        Map<String, Object> obj = MiniJson.parseObject(rawBody);
+        Map<String, Object> obj;
+        try {
+            obj = MiniJson.parseObject(rawBody);
+        } catch (MiniJson.JsonException e) {
+            throw new ModelException("模型服务返回了无效的数据格式（HTTP " + httpCode + "）。");
+        }
+        if (obj.get("error") != null) {
+            throw new ModelException("模型服务返回错误（HTTP " + httpCode
+                    + "），请检查 Base URL、模型名称与 API Key。");
+        }
         Object usageObj = obj.get("usage");
         if (usageObj instanceof Map) {
             Map<?, ?> u = (Map<?, ?>) usageObj;
@@ -792,12 +1009,13 @@ final class ModelClient {
                 }
             }
         }
-        return finalizeResponse(text.toString(), calls, usage, usageComplete, finishReason);
+        return finalizeResponse(text.toString(), calls, usage, usageComplete, finishReason, httpCode);
     }
 
     private static Response finalizeResponse(String text, TreeMap<Integer, ToolCallAccum> calls,
                                              int[] usage, boolean[] usageComplete,
-                                             String[] finishReason) throws ModelException {
+                                             String[] finishReason, int httpCode)
+            throws ModelException {
         if (utf8Length(text) > MAX_RESPONSE_TEXT_BYTES) {
             throw new ModelException("模型输出文本超过 64 KiB 限制。");
         }
@@ -806,7 +1024,7 @@ final class ModelClient {
         for (ToolCallAccum acc : calls.values()) {
             seq++;
             String name = acc.name == null ? "" : acc.name.trim();
-            if (!name.matches("^[A-Za-z0-9_]{1,64}$")) {
+            if (!name.matches(TOOL_NAME_PATTERN)) {
                 throw new ModelException("模型返回的工具名称无效。");
             }
             String id = acc.id == null || acc.id.trim().isEmpty() ? "call_" + seq : acc.id.trim();
@@ -829,7 +1047,7 @@ final class ModelClient {
             toolCalls.add(new ToolCall(id, name, MiniJson.stringify(parsed)));
         }
         if (text.trim().isEmpty() && toolCalls.isEmpty()) {
-            throw new ModelException("模型返回了空响应。");
+            throw new ModelException("模型返回了空响应（HTTP " + httpCode + "）。");
         }
         return new Response(text, toolCalls, usage[0], usage[1], usageComplete[0], finishReason[0]);
     }
