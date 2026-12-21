@@ -21,10 +21,20 @@ export {
   TOOL_LIMITS,
   TOOL_SCHEMAS,
   validateRelativePath,
+  validateWebUrl,
   validateTodoItems,
   validateToolArgs,
   validateToolResult
 } from './schemas.js';
+export {
+  CONTEXT_DEFAULTS,
+  normalizePreferences,
+  buildSystemPrompt,
+  estimateTokens,
+  summarizeHistory,
+  buildContextMessages,
+  previewContext
+} from './context.js';
 export {
   STATUS,
   ERROR_CODE,

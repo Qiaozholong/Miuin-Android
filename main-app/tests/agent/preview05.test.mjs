@@ -92,9 +92,9 @@ export async function runPreview05Tests() {
     assert.equal(BUDGET_DEFAULTS.MAX_TIMEOUT_SECONDS, 600);
     assert.deepEqual([...TOOL_POLICY_MODES], ['strict', 'disabled', 'readonly', 'standard', 'auto']);
 
-    // 18 new schemas + 4 existing tools = 22 <= native 32 tool limit.
+    // 21 schemas (18 preview05 + 3 web tools) + 4 core tools = 25 <= native 32 tool limit.
     const schemaNames = Object.keys(TOOL_SCHEMAS);
-    assert.equal(schemaNames.length, 18);
+    assert.equal(schemaNames.length, 21);
     const totalTools = schemaNames.length + 4;
     assert.ok(totalTools <= 32);
     for (const name of schemaNames) {
