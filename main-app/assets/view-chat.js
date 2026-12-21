@@ -1,13 +1,34 @@
-// Miuin Android 0.9.0-preview04 — Chat Message, Tool Activity & Error View Helpers (ESM)
+// Miuin Android 0.9.0-preview05 — Chat Message, Tool Activity & Error View Helpers (ESM)
 // Strict DOM text nodes & renderMarkdown only; never interprets raw HTML or renders raw tool args/output.
 
 import { renderMarkdown } from './render.js';
+import { formatBytes, formatDurationMs } from './ui-format.js';
+
+export { formatBytes, formatDurationMs };
 
 const TOOL_LABELS = Object.freeze({
   linux_shell: 'Linux 命令',
+  execute_python: 'Python 脚本',
   summarize_csv: 'CSV 数值汇总',
   get_local_hour: '读取本机时间',
   request_reaction: '立绘表情互动',
+  list_directory: '浏览目录',
+  read_file: '读取文件',
+  file_info: '文件信息',
+  search_files: '搜索文件名',
+  grep: '搜索文件内容',
+  write_file: '创建文件',
+  edit_file: '编辑文件',
+  move_file: '移动文件',
+  delete_file: '删除文件',
+  import_file: '导入文件',
+  export_file: '导出文件',
+  get_environment: '检测运行环境',
+  get_datetime: '读取时间',
+  calculator: '数值计算',
+  execute_javascript: '隔离沙盒脚本',
+  ask_user: '询问用户',
+  todo_list: '任务清单',
 });
 
 export function getFriendlyToolName(name) {
@@ -15,18 +36,6 @@ export function getFriendlyToolName(name) {
     return TOOL_LABELS[name];
   }
   return typeof name === 'string' && name.trim() ? name.trim().slice(0, 40) : '本地工具';
-}
-
-export function formatDurationMs(ms) {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  return `${(ms / 1000).toFixed(1)} s`;
-}
-
-export function formatBytes(bytes) {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KiB`;
 }
 
 export async function copyTextToClipboard(text) {
@@ -122,7 +131,7 @@ export function createToolActivityCard(initialEntries = []) {
 
   details.append(summary, list);
 
-  /** @type {Array<{ id: string, name: string, status: 'running'|'ok'|'error', startedAt: number, elapsedMs: number|null, summary: string }>} */
+  /** @type {Array<{ id: string, name: string, status: 'running'|'ok'|'error', startedAt: number, elapsedMs: number|null, summary: string, details: string }>} */
   const entries = [];
 
   function render() {
@@ -144,7 +153,9 @@ export function createToolActivityCard(initialEntries = []) {
       label.textContent =
         current.name === 'linux_shell'
           ? '正在等待确认或执行 Linux 命令…'
-          : `正在调用 ${getFriendlyToolName(current.name)}…`;
+          : current.name === 'execute_python'
+            ? '正在等待确认或执行 Python 脚本…'
+            : `正在调用 ${getFriendlyToolName(current.name)}…`;
     } else if (failed.length > 0) {
       const dur = totalMs > 0 ? ` · ${formatDurationMs(totalMs)}` : '';
       label.textContent = `工具活动（${entries.length} 项，${failed.length} 项未完成）${dur}`;
@@ -182,6 +193,27 @@ export function createToolActivityCard(initialEntries = []) {
         row.append(sumEl);
       }
 
+      if (item.details) {
+        const detailBox = document.createElement('div');
+        detailBox.className = 'tool-step-details';
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'tool-step-details-toggle';
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.textContent = '输入/输出摘要';
+        const detailText = document.createElement('p');
+        detailText.className = 'tool-step-details-text';
+        detailText.textContent = item.details;
+        detailText.hidden = true;
+        toggle.addEventListener('click', () => {
+          const open = toggle.getAttribute('aria-expanded') === 'true';
+          toggle.setAttribute('aria-expanded', String(!open));
+          detailText.hidden = open;
+        });
+        detailBox.append(toggle, detailText);
+        row.append(detailBox);
+      }
+
       list.append(row);
     }
   }
@@ -194,6 +226,10 @@ export function createToolActivityCard(initialEntries = []) {
       typeof ev.summary === 'string' && ev.summary.trim().length > 0
         ? ev.summary.trim().slice(0, 160)
         : '';
+    const safeDetails =
+      typeof ev.details === 'string' && ev.details.trim().length > 0
+        ? ev.details.trim().slice(0, 600)
+        : '';
 
     let existing = entries.find((e) => e.id === id && e.name === name && e.status === 'running');
     if (ev.phase === 'start') {
@@ -205,9 +241,11 @@ export function createToolActivityCard(initialEntries = []) {
           startedAt: Date.now(),
           elapsedMs: null,
           summary: safeSummary,
+          details: safeDetails,
         });
-      } else if (safeSummary) {
-        existing.summary = safeSummary;
+      } else {
+        if (safeSummary) existing.summary = safeSummary;
+        if (safeDetails) existing.details = safeDetails;
       }
       render();
       return;
@@ -222,6 +260,7 @@ export function createToolActivityCard(initialEntries = []) {
           ? Math.max(0, Math.round(ev.elapsedMs))
           : Math.max(0, Date.now() - existing.startedAt);
       if (safeSummary) existing.summary = safeSummary;
+      if (safeDetails) existing.details = safeDetails;
     } else {
       entries.push({
         id,
@@ -231,8 +270,9 @@ export function createToolActivityCard(initialEntries = []) {
         elapsedMs:
           typeof ev.elapsedMs === 'number' && Number.isFinite(ev.elapsedMs)
             ? Math.max(0, Math.round(ev.elapsedMs))
-            : null,
+          : null,
         summary: safeSummary,
+        details: safeDetails,
       });
     }
     render();
@@ -245,6 +285,7 @@ export function createToolActivityCard(initialEntries = []) {
       status: e.status,
       elapsedMs: e.elapsedMs,
       summary: e.summary,
+      details: e.details,
     }));
   }
 
@@ -259,6 +300,7 @@ export function createToolActivityCard(initialEntries = []) {
         startedAt: Date.now(),
         elapsedMs: typeof e.elapsedMs === 'number' ? e.elapsedMs : null,
         summary: typeof e.summary === 'string' ? e.summary.slice(0, 160) : '',
+        details: typeof e.details === 'string' ? e.details.slice(0, 600) : '',
       });
     }
   }

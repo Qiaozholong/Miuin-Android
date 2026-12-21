@@ -114,7 +114,7 @@ export function createAgent(options) {
 
   return {
     async send(text, file) {
-      if (text.startsWith('/linux ')) {
+        if (text.startsWith('/linux ')) {
         const cmd = text.slice(7).trim();
         if (onTool) onTool({ phase: 'start', id: 't-linux', name: 'linux_shell', summary: '等待原生确认' });
         const t0 = Date.now();
@@ -127,13 +127,34 @@ export function createAgent(options) {
           if (onTool) onTool({ phase: 'end', id: 't-linux', name: 'linux_shell', ok: false, elapsedMs: Date.now() - t0, summary: '未执行' });
           return { status: 'error', text: err && err.message ? err.message : 'Linux 执行失败' };
         }
+        }
+
+      if (text.startsWith('/python')) {
+        window.__agentLocalCommands = window.__agentLocalCommands || [];
+        window.__agentLocalCommands.push({ kind: 'python', text });
+        if (onTool) onTool({ phase: 'start', id: 't-python', name: 'execute_python', summary: '等待原生确认' });
+        await new Promise((r) => setTimeout(r, 20));
+        if (onTool) onTool({ phase: 'end', id: 't-python', name: 'execute_python', ok: true, elapsedMs: 20, summary: 'Python 脚本执行完成', details: '输出 2 行，退出码 0' });
+        const out = 'python-output\\n[exit code: 0]';
+        localHistory.push({ role: 'user', text }, { role: 'assistant', text: out });
+        return { status: 'ok', text: out };
+      }
+
+      if (text.startsWith('/files')) {
+        window.__agentLocalCommands = window.__agentLocalCommands || [];
+        window.__agentLocalCommands.push({ kind: 'files', text });
+        if (onTool) onTool({ phase: 'start', id: 't-files', name: 'list_directory', summary: '正在列出工作区' });
+        if (onTool) onTool({ phase: 'end', id: 't-files', name: 'list_directory', ok: true, elapsedMs: 8, summary: '已列出工作区文件', details: '共 2 个条目' });
+        const out = 'notes/\\nreadme.txt\\n[exit code: 0]';
+        localHistory.push({ role: 'user', text }, { role: 'assistant', text: out });
+        return { status: 'ok', text: out };
       }
 
       if (typeof options.model === 'function') {
         if (text === '__TOOL_DEMO__') {
           if (onTool) onTool({ phase: 'start', id: 't-1', name: 'summarize_csv', summary: '正在汇总数值列', args: { secretRawArg: 'MUST_NOT_RENDER' } });
           await new Promise((r) => setTimeout(r, 40));
-          if (onTool) onTool({ phase: 'end', id: 't-1', name: 'summarize_csv', ok: true, elapsedMs: 128, summary: '已完成 2 个数值列汇总', output: 'RAW_OUTPUT_SECRET' });
+          if (onTool) onTool({ phase: 'end', id: 't-1', name: 'summarize_csv', ok: true, elapsedMs: 128, summary: '已完成 2 个数值列汇总', details: '已汇总 2 列，共 3 行', output: 'RAW_OUTPUT_SECRET' });
         }
         const msgs = localHistory.map((m) => ({ role: m.role, content: m.text }));
         msgs.push({ role: 'user', content: text });
@@ -188,6 +209,199 @@ export function createAgent(options) {
 }
 """
 
+SHIM_TOOLS_API_JS = r"""
+const TOOL_DEFAULTS = {
+  strict: { mode: 'strict', timeoutSeconds: 60, maxModelCalls: 24, maxToolCalls: 16, grants: {}, runtimeReady: true },
+  fs: { 'readme.txt': 'Hello workspace', 'notes/page.txt': 'first line\nsecond line\nthird line\n', 'notes/inner.txt': 'inner', 'notes/search.txt': 'alpha\nbeta\n' },
+};
+const TOOL_ENC = new TextEncoder();
+const TOOL_DEC = new TextDecoder();
+
+function toolBytes(text) { return TOOL_ENC.encode(String(text ?? '')).length; }
+function toolClone(value) { return JSON.parse(JSON.stringify(value === undefined ? null : value)); }
+
+export function createToolClient(getSessionId) {
+  const listeners = new Set();
+
+  function ensureState() {
+    const s = window.__mockToolState || (window.__mockToolState = {});
+    if (!s.policy) s.policy = toolClone(TOOL_DEFAULTS.strict);
+    if (!s.todos) s.todos = {};
+    if (!s.fs) s.fs = { ...TOOL_DEFAULTS.fs };
+    if (typeof s.readPageSize !== 'number') s.readPageSize = 0;
+    if (typeof s.listPageSize !== 'number') s.listPageSize = 0;
+    return s;
+  }
+
+  function emit(event) {
+    for (const listener of Array.from(listeners)) {
+      try { listener(event); } catch (_) {}
+    }
+  }
+
+  function fsEntries(fs, dir) {
+    const cleanDir = String(dir || '').replace(/^\/+|\/+$/g, '');
+    const prefix = cleanDir ? cleanDir + '/' : '';
+    const dirs = new Set();
+    const files = [];
+    for (const path of Object.keys(fs)) {
+      if (!path.startsWith(prefix)) continue;
+      const rest = path.slice(prefix.length);
+      if (!rest) continue;
+      const slash = rest.indexOf('/');
+      if (slash !== -1) dirs.add(rest.slice(0, slash));
+      else files.push({ name: rest, path, type: 'file', size: toolBytes(fs[path]) });
+    }
+    const entries = [];
+    for (const d of Array.from(dirs).sort()) entries.push({ name: d, path: prefix + d, type: 'dir', size: 0 });
+    for (const f of files.sort((a, b) => a.name.localeCompare(b.name))) entries.push(f);
+    return entries;
+  }
+
+  async function call(tool, args) {
+    const safeArgs = args && typeof args === 'object' ? toolClone(args) : {};
+    const sid = typeof getSessionId === 'function' ? getSessionId() : 'draft';
+    window.__toolCalls = window.__toolCalls || [];
+    window.__toolCalls.push({ tool, sessionId: sid, args: safeArgs });
+    const s = ensureState();
+
+    if (tool === 'session_changed') {
+      s.sessionChanged = s.sessionChanged || [];
+      s.sessionChanged.push(sid);
+      return { ok: true };
+    }
+    if (tool === 'tool_policy' || tool === 'manage_policy') {
+      return toolClone(s.policy);
+    }
+    if (tool === 'todo_list') {
+      if (Array.isArray(safeArgs.items)) {
+        s.todos[sid] = safeArgs.items.map((item) => ({
+          text: String(item && item.text ? item.text : ''),
+          status: item && (item.status === 'doing' || item.status === 'done') ? item.status : 'pending',
+        }));
+        emit({ type: 'todos', sessionId: sid, items: toolClone(s.todos[sid]) });
+      }
+      return { items: toolClone(s.todos[sid] || []) };
+    }
+    if (tool === 'list_directory') {
+      const all = fsEntries(s.fs, safeArgs.path || '');
+      const offset = typeof safeArgs.offset === 'number' ? Math.max(0, Math.floor(safeArgs.offset)) : 0;
+      if (s.listPageSize > 0) {
+        const slice = all.slice(offset, offset + s.listPageSize);
+        const res = { entries: slice };
+        if (offset + s.listPageSize < all.length) res.nextOffset = offset + s.listPageSize;
+        return res;
+      }
+      return { entries: all };
+    }
+    if (tool === 'read_file') {
+      const path = String(safeArgs.path || '');
+      if (typeof s.fs[path] !== 'string') throw new Error('文件不存在。');
+      const text = s.fs[path];
+      const bytes = TOOL_ENC.encode(text);
+      const offset = typeof safeArgs.offset === 'number' ? Math.max(0, Math.floor(safeArgs.offset)) : 0;
+      if (offset > bytes.length) throw new Error('读取偏移超出文件大小。');
+      const requested = typeof safeArgs.limit === 'number' && safeArgs.limit > 0 ? safeArgs.limit : 16384;
+      const limit = s.readPageSize > 0 ? Math.min(requested, s.readPageSize) : requested;
+      let end = Math.min(bytes.length, offset + limit);
+      while (end < bytes.length && end > offset && (bytes[end] & 0xc0) === 0x80) end -= 1;
+      const res = { text: TOOL_DEC.decode(bytes.subarray(offset, end)), size: bytes.length };
+      if (end < bytes.length) res.nextOffset = end;
+      return res;
+    }
+    if (tool === 'file_info') {
+      const path = String(safeArgs.path || '');
+      if (typeof s.fs[path] !== 'string') throw new Error('文件不存在。');
+      return { path, type: 'file', size: toolBytes(s.fs[path]), modifiedMs: 1700000000000 };
+    }
+    if (tool === 'write_file') {
+      const path = String(safeArgs.path || '').trim();
+      if (!path) throw new Error('文件路径不能为空。');
+      if (Object.prototype.hasOwnProperty.call(s.fs, path)) throw new Error('文件已存在，禁止覆盖。');
+      const text = typeof safeArgs.text === 'string' ? safeArgs.text : '';
+      s.fs[path] = text;
+      return { path, size: toolBytes(text) };
+    }
+    if (tool === 'edit_file') {
+      const path = String(safeArgs.path || '');
+      if (typeof s.fs[path] !== 'string') throw new Error('文件不存在。');
+      const content = s.fs[path];
+      const oldText = typeof safeArgs.oldText === 'string' ? safeArgs.oldText : '';
+      const newText = typeof safeArgs.newText === 'string' ? safeArgs.newText : '';
+      if (!oldText) throw new Error('原文片段不能为空。');
+      const first = content.indexOf(oldText);
+      const second = first === -1 ? -1 : content.indexOf(oldText, first + oldText.length);
+      if (first === -1) throw new Error('原文片段未找到。');
+      if (second !== -1) throw new Error('原文片段不唯一，请提供更长的原文。');
+      const next = content.slice(0, first) + newText + content.slice(first + oldText.length);
+      s.fs[path] = next;
+      return { path, size: toolBytes(next) };
+    }
+    if (tool === 'move_file') {
+      const path = String(safeArgs.path || '');
+      const to = String(safeArgs.to || '').trim();
+      if (typeof s.fs[path] !== 'string') throw new Error('文件不存在。');
+      if (!to) throw new Error('目标路径不能为空。');
+      if (Object.prototype.hasOwnProperty.call(s.fs, to)) throw new Error('目标路径已存在。');
+      s.fs[to] = s.fs[path];
+      delete s.fs[path];
+      return { path: to };
+    }
+    if (tool === 'delete_file') {
+      const path = String(safeArgs.path || '');
+      if (typeof s.fs[path] !== 'string') throw new Error('文件不存在。');
+      delete s.fs[path];
+      return { path };
+    }
+    if (tool === 'import_file') {
+      const next = s.importQueue && s.importQueue.length > 0 ? s.importQueue.shift() : { path: 'imports/imported.txt', text: 'imported content' };
+      if (Object.prototype.hasOwnProperty.call(s.fs, next.path)) throw new Error('导入目标已存在。');
+      s.fs[next.path] = next.text;
+      return { path: next.path, size: toolBytes(next.text) };
+    }
+    if (tool === 'export_file') {
+      const path = String(safeArgs.path || '');
+      if (typeof s.fs[path] !== 'string') throw new Error('文件不存在。');
+      s.exports = s.exports || [];
+      s.exports.push(path);
+      return { path: 'Download/' + path };
+    }
+    throw new Error('不支持的工具：' + String(tool));
+  }
+
+  const client = {
+    call,
+    async cancel() {
+      window.__toolCalls = window.__toolCalls || [];
+      window.__toolCalls.push({ tool: '@cancel', sessionId: typeof getSessionId === 'function' ? getSessionId() : 'draft', args: {} });
+      return true;
+    },
+    policy() {
+      return call('tool_policy', {});
+    },
+    subscribe(listener) {
+      if (typeof listener !== 'function') return () => {};
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+
+  window.__lastToolClient = client;
+  window.__emitToolEvent = (event) => emit(event);
+  window.__setMockTodos = (sessionId, items) => {
+    const s = ensureState();
+    s.todos[sessionId] = items;
+    emit({ type: 'todos', sessionId, items: toolClone(items) });
+  };
+  window.__getLatestSessionId = () => {
+    const calls = (window.__toolCalls || []).filter((c) => c.tool === 'session_changed');
+    return calls.length ? calls[calls.length - 1].sessionId : 'draft';
+  };
+  window.__toolState = ensureState;
+  return client;
+}
+"""
+
 SYNTHETIC_LEGACY_CANVAS_PORTRAIT = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>Legacy Canvas Portrait</title></head>
@@ -236,9 +450,21 @@ def run_static_audit() -> None:
     owned = [
         ASSETS_DIR / "index.html",
         ASSETS_DIR / "style.css",
+        ASSETS_DIR / "style-preview05.css",
         ASSETS_DIR / "ui.js",
         ASSETS_DIR / "view-chat.js",
         ASSETS_DIR / "view-history.js",
+        ASSETS_DIR / "view-tasks.js",
+        ASSETS_DIR / "view-tools.js",
+        ASSETS_DIR / "view-workspace.js",
+        ASSETS_DIR / "ui-observe.js",
+        ASSETS_DIR / "ui-format.js",
+        ASSETS_DIR / "ui-diff.js",
+        ASSETS_DIR / "ui-tool-policy.js",
+        ASSETS_DIR / "ui-tools-controller.js",
+        ASSETS_DIR / "ui-workspace-controller.js",
+        ASSETS_DIR / "ui-session-model.js",
+        ASSETS_DIR / "ui-chat-controller.js",
     ]
     for f in owned:
         assert f.is_file(), f"Missing owned file: {f}"
@@ -247,15 +473,45 @@ def run_static_audit() -> None:
     ui_js = (ASSETS_DIR / "ui.js").read_text(encoding="utf-8")
     view_chat = (ASSETS_DIR / "view-chat.js").read_text(encoding="utf-8")
     view_hist = (ASSETS_DIR / "view-history.js").read_text(encoding="utf-8")
+    chat_ctrl = (ASSETS_DIR / "ui-chat-controller.js").read_text(encoding="utf-8")
+    tools_ctrl = (ASSETS_DIR / "ui-tools-controller.js").read_text(encoding="utf-8")
+    ws_ctrl = (ASSETS_DIR / "ui-workspace-controller.js").read_text(encoding="utf-8")
+    view_ws = (ASSETS_DIR / "view-workspace.js").read_text(encoding="utf-8")
 
     # Shared contract links & imports
     assert 'href="./render.css"' in html, "index.html must link ./render.css"
     assert 'href="./style.css"' in html, "index.html must link ./style.css"
+    assert 'href="./style-preview05.css"' in html, "index.html must link ./style-preview05.css"
     assert 'src="/portrait.html"' in html, "index.html must embed /portrait.html"
     assert "0.9.0-preview04" in html, "index.html must reflect 0.9.0-preview04"
-    assert "from './history.js'" in ui_js and "loadHistory" in ui_js and "saveHistory" in ui_js
+    assert "from './history.js'" in chat_ctrl and "loadHistory" in chat_ctrl and "saveHistory" in chat_ctrl
+    assert "from './agent.js'" in chat_ctrl and "createAgent" in chat_ctrl
+    assert "from './tools-api.js'" in tools_ctrl and "createToolClient" in tools_ctrl
     assert "from './render.js'" in ui_js and "renderMarkdown" in ui_js
     assert "from './render.js'" in view_chat and "renderMarkdown" in view_chat
+    assert "createToolClient" in tools_ctrl and "session_changed" in tools_ctrl and "manage_policy" in tools_ctrl
+    assert "ui-chat-controller.js" in ui_js and "ui-tools-controller.js" in ui_js and "ui-workspace-controller.js" in ui_js
+    assert "view-workspace.js" in ui_js and "view-tasks.js" in ui_js and "view-tools.js" in ui_js
+    assert "list_directory" in ws_ctrl and "read_file" in ws_ctrl and "write_file" in ws_ctrl
+    assert "edit_file" in ws_ctrl and "move_file" in ws_ctrl and "delete_file" in ws_ctrl
+    assert "import_file" in ws_ctrl and "export_file" in ws_ctrl
+    assert "buildLineDiff" in ws_ctrl
+
+    # New preview05 controls present
+    for needle in (
+        'id="modeIndicatorBtn"',
+        'id="managePolicyBtn"',
+        'id="toolsTabWorkspace"',
+        'id="toolsPaneWorkspace"',
+        'id="taskProgress"',
+        'id="wsList"',
+        'id="wsPreviewCard"',
+        'id="wsEditCard"',
+        'id="wsCreateCard"',
+        'id="wsMoveCard"',
+        'maxlength="16000"',
+    ):
+        assert needle in html, f"index.html missing {needle}"
 
     # Decluttered default chat checks
     assert "data-quick" not in html, "Demo quick chips must be removed from default chat"
@@ -277,9 +533,25 @@ def run_static_audit() -> None:
         (r"\bev\.args\b", "must never render raw tool args"),
         (r"\bev\.output\b", "must never render raw tool output"),
     ]
-    for name, src in [("ui.js", ui_js), ("view-chat.js", view_chat), ("view-history.js", view_hist)]:
+    js_files = [
+        "ui.js", "view-chat.js", "view-history.js", "view-tasks.js", "view-tools.js", "view-workspace.js",
+        "ui-observe.js", "ui-format.js", "ui-diff.js", "ui-tool-policy.js", "ui-tools-controller.js",
+        "ui-workspace-controller.js", "ui-session-model.js", "ui-chat-controller.js",
+    ]
+    for name in js_files:
+        src = (ASSETS_DIR / name).read_text(encoding="utf-8")
         for pat, msg in forbidden_patterns:
             assert not re.search(pat, src), f"{name}: {msg} ({pat})"
+
+    # Controllers must stay DOM-free; views must not import controllers' transport concerns.
+    for name in (
+        "ui-observe.js", "ui-format.js", "ui-diff.js", "ui-tool-policy.js",
+        "ui-tools-controller.js", "ui-workspace-controller.js", "ui-session-model.js",
+        "ui-chat-controller.js",
+    ):
+        src = (ASSETS_DIR / name).read_text(encoding="utf-8")
+        assert "document." not in src, f"{name}: controller must be independent of rendering/DOM"
+        assert "window." not in src, f"{name}: controller must not touch window"
 
     print("[PASS] static security & contract audit")
 
@@ -310,6 +582,16 @@ def make_route_handler(use_shims: bool, legacy_canvas_portrait: bool = False):
                 return
             if rel == "agent.js":
                 route.fulfill(status=200, content_type="text/javascript; charset=utf-8", body=SHIM_AGENT_JS)
+                return
+            if rel == "tools-api.js":
+                route.fulfill(status=200, content_type="text/javascript; charset=utf-8", body=SHIM_TOOLS_API_JS)
+                return
+
+        if rel == "tools-api.js":
+            target = (ASSETS_DIR / rel).resolve()
+            if not target.is_file():
+                # Optional stub while the shared domain module is not present yet.
+                route.fulfill(status=200, content_type="text/javascript; charset=utf-8", body=SHIM_TOOLS_API_JS)
                 return
 
         target = (ASSETS_DIR / rel).resolve()
@@ -349,6 +631,7 @@ def install_mock_host_script(
       modelAsk: [],
       historyLoad: [],
       historySave: [],
+      toolRequest: [],
     }};
     window.__mockModelStatus = {json.dumps(m_cfg)};
     window.__mockRuntimeStatus = {json.dumps(r_cfg)};
@@ -358,6 +641,7 @@ def install_mock_host_script(
     window.__mockModelHandler = null;
     window.__mockLinuxHandler = null;
     window.__mockPickFile = {{ name: 'expenses.csv', text: 'item,amount\\nCoffee,18\\nTea,12' }};
+    window.__mockToolPolicy = {{ mode: 'strict', timeoutSeconds: 60, maxModelCalls: 24, maxToolCalls: 16, grants: {{}}, runtimeReady: true }};
 
     window.MiuinHost = {{
       modelStatus(id) {{
@@ -425,6 +709,36 @@ def install_mock_host_script(
         window.__mockHistoryJson = jsonString;
         setTimeout(() => window.onMiuinHistory(id, {{ ok: true, value: true }}), 0);
       }},
+      toolRequest(id, sessionId, tool, argsJson) {{
+        window.__hostCalls.toolRequest.push({{ id, sessionId, tool, args: argsJson }});
+        let value = {{}};
+        try {{
+          const args = JSON.parse(argsJson || '{{}}');
+          if (tool === 'tool_policy' || tool === 'manage_policy') {{
+            value = {{ ...window.__mockToolPolicy }};
+          }} else if (tool === 'session_changed') {{
+            value = {{ ok: true }};
+          }} else if (tool === 'todo_list') {{
+            value = {{ items: [] }};
+          }} else if (tool === 'list_directory') {{
+            value = {{ entries: [] }};
+          }} else if (tool === 'linux_shell') {{
+            value = {{ output: 'aarch64\\n[exit code: 0]', exitCode: 0 }};
+          }} else if (tool === 'execute_python') {{
+            value = {{ output: '42\\n[exit code: 0]', exitCode: 0 }};
+          }} else if (tool === 'read_file') {{
+            throw new Error('文件不存在。');
+          }} else if (tool === 'write_file' || tool === 'edit_file' || tool === 'move_file' || tool === 'delete_file') {{
+            value = {{ path: args && typeof args.path === 'string' ? args.path : '' }};
+          }} else {{
+            value = {{}};
+          }}
+        }} catch (err) {{
+          setTimeout(() => window.onMiuinResult(id, {{ ok: false, error: (err && err.message) || '工具调用失败。' }}), 0);
+          return;
+        }}
+        setTimeout(() => window.onMiuinResult(id, {{ ok: true, value }}), 0);
+      }},
     }};
     """
 
@@ -437,6 +751,20 @@ def assert_no_horizontal_overflow(page, label: str) -> None:
     })""")
     assert metrics["scrollW"] <= metrics["clientW"] + 1, f"{label}: horizontal overflow {metrics}"
     assert metrics["bodyScrollW"] <= metrics["clientW"] + 1, f"{label}: body overflow {metrics}"
+
+
+def ensure_ws_entry(page, path: str) -> None:
+    """Load additional list pages until the workspace entry is present (or fail waiting)."""
+    selector = f'#wsList .ws-entry-main[data-ws-path="{path}"]'
+    for _ in range(5):
+        if page.locator(selector).count() > 0:
+            return
+        if page.locator("#wsMoreBtn").is_visible():
+            page.click("#wsMoreBtn")
+            page.wait_for_timeout(80)
+        else:
+            page.wait_for_timeout(80)
+    page.wait_for_selector(selector)
 
 
 def run_shimmed_ux_suite(browser, shot_dir: Path) -> None:
@@ -864,10 +1192,455 @@ def run_real_shared_modules_integration(browser, shot_dir: Path) -> None:
         page.click("#sendBtn")
         page.wait_for_selector(".msg-bubble.linux-output")
         assert "aarch64" in page.locator(".msg-bubble.linux-output").inner_text()
+
+        # preview05 shell: compact mode indicator, policy card and workspace tab (stub or real tools-api)
+        page.wait_for_function(
+            "() => { const b = document.getElementById('modeIndicatorBtn'); return Boolean(b) && !['pending', 'unknown'].includes(b.dataset.mode); }",
+            timeout=6000,
+        )
+        page.click("#modeIndicatorBtn")
+        page.wait_for_selector("#toolsSheet:not([hidden])")
+        assert page.locator("#policyCard").is_visible()
+        page.click("#toolsTabWorkspace")
+        page.wait_for_timeout(120)
+        ws_visible = page.locator("#wsBrowser").is_visible() or page.locator("#wsUnavailableCard").is_visible()
+        assert ws_visible, "Workspace pane must show either browser or unavailable guidance"
+        page.click("#closeToolsBtn")
         assert not errors, f"Real integration post-chat errors ({tag}): {errors}"
         ctx.close()
 
     print("[PASS] real shared agent.js + history.js + render.js + render.css integration at 320 & 390")
+
+
+def run_preview05_suite(browser, shot_dir: Path) -> None:
+    # 1) Compact mode indicator, policy management, policy refresh after settings resume (320 & 390)
+    for vw, vh in [(320, 568), (390, 844)]:
+        ctx = browser.new_context(viewport={"width": vw, "height": vh})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.route(f"{BASE_URL}/**", make_route_handler(use_shims=True))
+        page.add_init_script(install_mock_host_script())
+        page.add_init_script("""
+          window.__toolCalls = [];
+          window.__shimLoadHistory = async () => ({ version: 1, activeId: '', sessions: [] });
+          window.__shimSaveHistory = async () => {};
+        """)
+        page.goto(f"{BASE_URL}/index.html", wait_until="networkidle")
+        page.wait_for_function("() => document.getElementById('modeIndicatorLabel').textContent === '严格'")
+        assert_no_horizontal_overflow(page, f"preview05 initial {vw}x{vh}")
+        assert page.locator("#toolsTabWorkspace").count() == 1
+        mode_box = page.locator("#modeIndicatorBtn").bounding_box()
+        settings_box = page.locator("#settingsBtn").bounding_box()
+        assert mode_box and mode_box["width"] >= 30 and mode_box["height"] >= 30, f"Mode chip too small: {mode_box}"
+        assert settings_box and settings_box["width"] >= 100, f"Model pill squeezed: {settings_box}"
+        assert mode_box["x"] >= settings_box["x"] + settings_box["width"] - 1, "Mode chip overlaps model pill"
+
+        page.click("#modeIndicatorBtn")
+        page.wait_for_selector("#toolsSheet:not([hidden])")
+        assert page.locator("#policyCard").is_visible()
+        assert page.locator("#policyModePill").inner_text().strip() == "严格"
+        budget = page.locator("#policyBudget").inner_text()
+        assert "超时 60 秒" in budget and "工具调用 16 次" in budget and "Runtime 就绪" in budget
+        assert_no_horizontal_overflow(page, f"preview05 policy card {vw}x{vh}")
+
+        # Manage policy launches native manage_policy and reflects returned policy
+        page.evaluate("""() => {
+          window.__mockToolState.policy = { mode: 'standard', timeoutSeconds: 90, maxModelCalls: 12, maxToolCalls: 8, grants: { read_file: 'session' }, runtimeReady: true };
+        }""")
+        page.click("#managePolicyBtn")
+        page.wait_for_function("() => document.getElementById('modeIndicatorLabel').textContent === '标准'")
+        assert page.locator("#policyModePill").inner_text().strip() == "标准"
+        budget2 = page.locator("#policyBudget").inner_text()
+        assert "超时 90 秒" in budget2 and "工具调用 8 次" in budget2 and "会话授权 1 项" in budget2
+        assert page.evaluate("window.__toolCalls.filter(c => c.tool === 'manage_policy').length") >= 1
+        assert page.evaluate("window.__toolCalls.filter(c => c.tool === 'session_changed').length") >= 1
+
+        # Policy refreshed after returning from native settings
+        page.evaluate("""() => {
+          window.__mockToolState.policy = { mode: 'readonly', timeoutSeconds: 60, maxModelCalls: 24, maxToolCalls: 16, grants: {}, runtimeReady: true };
+          window.onMiuinHostResume();
+        }""")
+        page.wait_for_function("() => document.getElementById('modeIndicatorLabel').textContent === '只读'")
+        page.click("#closeToolsBtn")
+        assert not errors, f"Preview05 basic page errors ({vw}x{vh}): {errors}"
+        ctx.close()
+    print("[PASS] preview05 mode indicator, native manage_policy, refresh after settings & mobile layout")
+
+    # 2) Runtime not ready -> upgrade guidance & workspace unavailable recovery
+    ctx = browser.new_context(viewport={"width": 390, "height": 844})
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route(f"{BASE_URL}/**", make_route_handler(use_shims=True))
+    page.add_init_script(install_mock_host_script(initial_runtime={"state": "inactive", "ready": False, "installed": True, "message": "请先激活 Runtime"}))
+    page.add_init_script("""
+      window.__toolCalls = [];
+      window.__mockToolState = {
+        policy: { mode: 'strict', timeoutSeconds: 60, maxModelCalls: 24, maxToolCalls: 16, grants: {}, runtimeReady: false },
+        todos: {}, readPageSize: 16, listPageSize: 2,
+        fs: { 'readme.txt': 'Hello workspace' },
+      };
+      window.__shimLoadHistory = async () => ({ version: 1, activeId: '', sessions: [] });
+      window.__shimSaveHistory = async () => {};
+    """)
+    page.goto(f"{BASE_URL}/index.html", wait_until="networkidle")
+    page.wait_for_function("() => document.getElementById('modeIndicatorLabel').textContent === '严格'")
+    page.click("#toolsBtn")
+    page.wait_for_selector("#toolsSheet:not([hidden])")
+    page.wait_for_selector("#runtimePolicyHint:not([hidden])")
+    assert "Runtime" in page.locator("#runtimePolicyHint").inner_text()
+    assert "请先激活 Runtime" in page.locator("#runtimeStatusDesc").inner_text()
+    page.click("#toolsTabWorkspace")
+    page.wait_for_selector("#wsUnavailableCard:not([hidden])")
+    assert page.locator("#wsBrowser").is_hidden()
+    assert "Runtime" in page.locator("#wsUnavailableDesc").inner_text()
+    page.click("#wsOpenRuntimeBtn")
+    assert page.evaluate("window.__hostCalls.openRuntime") == 1
+    page.click("#wsManagePolicyBtn")
+    page.wait_for_timeout(60)
+    assert page.evaluate("window.__toolCalls.filter(c => c.tool === 'manage_policy').length") >= 1
+    # Simulate installing/upgrading runtime and policy reporting readiness, then recheck
+    page.evaluate("""() => {
+      window.__mockRuntimeStatus = { state: 'ready', ready: true, installed: true, message: 'Miuin Runtime 已就绪' };
+      window.__mockToolState.policy = { mode: 'standard', timeoutSeconds: 60, maxModelCalls: 24, maxToolCalls: 16, grants: {}, runtimeReady: true };
+    }""")
+    page.click("#wsRetryBtn")
+    page.wait_for_selector("#wsBrowser:not([hidden])")
+    page.wait_for_selector("#wsList .ws-entry")
+    assert page.locator("#wsUnavailableCard").is_hidden()
+    assert "readme.txt" in page.locator("#wsList").inner_text()
+    assert not errors, f"Runtime guidance page errors: {errors}"
+    ctx.close()
+    print("[PASS] preview05 optional Runtime detection, upgrade guidance & workspace recovery")
+
+    # 3) Workspace browser full flow with paging, import/export, create, edit diff/move/delete at 320
+    ctx = browser.new_context(viewport={"width": 320, "height": 568})
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route(f"{BASE_URL}/**", make_route_handler(use_shims=True))
+    page.add_init_script(install_mock_host_script())
+    page.add_init_script(r"""
+      window.__toolCalls = [];
+      window.__mockToolState = {
+        policy: { mode: 'standard', timeoutSeconds: 60, maxModelCalls: 24, maxToolCalls: 16, grants: {}, runtimeReady: true },
+        todos: {}, readPageSize: 16, listPageSize: 2,
+        fs: {
+          'readme.txt': 'Hello workspace',
+          'archive/old.txt': 'old file',
+          'notes/page.txt': 'first line\nsecond line\nthird line\n',
+          'notes/inner.txt': 'inner',
+          'notes/beta.txt': 'beta',
+        },
+      };
+      window.__shimLoadHistory = async () => ({ version: 1, activeId: '', sessions: [] });
+      window.__shimSaveHistory = async () => {};
+    """)
+    page.goto(f"{BASE_URL}/index.html", wait_until="networkidle")
+    page.wait_for_function("() => document.getElementById('modeIndicatorLabel').textContent === '标准'")
+    page.click("#toolsBtn")
+    page.wait_for_selector("#toolsSheet:not([hidden])")
+    page.click("#toolsTabWorkspace")
+    page.wait_for_selector("#wsBrowser:not([hidden])")
+    page.wait_for_function("() => document.querySelectorAll('#wsList .ws-entry').length >= 2")
+    tab_box = page.locator("#toolsTabWorkspace").bounding_box()
+    assert tab_box and tab_box["x"] + tab_box["width"] <= 320, f"Workspace tab overflow: {tab_box}"
+    assert page.locator("#wsPathLabel").inner_text().strip() == "/"
+    assert page.locator("#wsMoreBtn").is_visible()
+    page.click("#wsMoreBtn")
+    page.wait_for_function("() => document.querySelectorAll('#wsList .ws-entry').length === 3")
+    assert page.locator("#wsMoreBtn").is_hidden()
+    assert "readme.txt" in page.locator("#wsList").inner_text()
+
+    # Navigate into directory and load remaining entries
+    page.locator('#wsList .ws-entry-main[data-ws-path="notes"]').click()
+    page.wait_for_function("() => document.getElementById('wsPathLabel').textContent === '/notes'")
+    page.wait_for_function("() => document.querySelectorAll('#wsList .ws-entry').length === 2")
+    page.click("#wsMoreBtn")
+    page.wait_for_function("() => document.querySelectorAll('#wsList .ws-entry').length === 3")
+    assert page.locator('#wsList .ws-entry-main[data-ws-path="notes/page.txt"]').count() == 1
+
+    # Text preview with page navigation
+    page.locator('#wsList .ws-entry-main[data-ws-path="notes/page.txt"]').click()
+    page.wait_for_selector("#wsPreviewCard:not([hidden])")
+    page.wait_for_function("() => document.getElementById('wsPreviewText').textContent === 'first line\\nsecon'")
+    assert "第 1 页" in page.locator("#wsPreviewMeta").inner_text()
+    assert "还有更多内容" in page.locator("#wsPreviewMeta").inner_text()
+    assert page.locator("#wsPrevPageBtn").is_disabled()
+    page.click("#wsNextPageBtn")
+    page.wait_for_function("() => document.getElementById('wsPreviewText').textContent === 'd line\\nthird lin'")
+    assert "第 2 页" in page.locator("#wsPageInfo").inner_text()
+    page.click("#wsNextPageBtn")
+    page.wait_for_function("() => document.getElementById('wsPreviewText').textContent === 'e\\n'")
+    assert "第 3 页" in page.locator("#wsPageInfo").inner_text()
+    assert page.locator("#wsNextPageBtn").is_disabled()
+    page.click("#wsPrevPageBtn")
+    page.wait_for_function("() => document.getElementById('wsPreviewText').textContent === 'd line\\nthird lin'")
+    assert_no_horizontal_overflow(page, "preview05 workspace preview 320")
+
+    # Export
+    page.click("#wsExportBtn")
+    page.wait_for_function("() => document.getElementById('wsStatus').textContent.includes('已导出到 Download/notes/page.txt')")
+    assert page.evaluate("window.__toolCalls.filter(c => c.tool === 'export_file').length") == 1
+    page.click("#wsPreviewCloseBtn")
+    page.wait_for_function("() => document.getElementById('wsPreviewCard').hidden === true")
+
+    # Create + duplicate error
+    page.click("#wsCreateBtn")
+    page.wait_for_selector("#wsCreateCard:not([hidden])")
+    page.fill("#wsCreatePath", "notes/new.txt")
+    page.fill("#wsCreateText", "created body")
+    assert page.locator("#wsCreateCount").inner_text().find("字节") >= 0
+    page.click("#wsCreateSubmitBtn")
+    page.wait_for_function("() => document.getElementById('wsStatus').textContent.includes('已创建 notes/new.txt')")
+    ensure_ws_entry(page, "notes/new.txt")
+    page.click("#wsCreateBtn")
+    page.fill("#wsCreatePath", "notes/new.txt")
+    page.fill("#wsCreateText", "again")
+    page.click("#wsCreateSubmitBtn")
+    page.wait_for_selector("#wsCreateError:not([hidden])")
+    assert "已存在" in page.locator("#wsCreateError").inner_text()
+    page.click("#wsCreateCancelBtn")
+
+    # Edit preview/diff, confirm, and clear error path
+    ensure_ws_entry(page, "notes/new.txt")
+    page.locator('#wsList .ws-entry-main[data-ws-path="notes/new.txt"]').click()
+    page.wait_for_function("() => document.getElementById('wsPreviewText').textContent === 'created body'")
+    page.click("#wsEditBtn")
+    page.wait_for_selector("#wsEditCard:not([hidden])")
+    page.fill("#wsEditOld", "created")
+    page.fill("#wsEditNew", "updated")
+    assert page.locator("#wsEditConfirmBtn").is_disabled()
+    page.click("#wsEditPreviewBtn")
+    page.wait_for_selector("#wsEditDiff:not([hidden])")
+    diff_text = page.locator("#wsEditDiffBody").inner_text()
+    assert "created" in diff_text and "updated" in diff_text
+    assert page.locator("#wsEditDiffBody .ws-diff-row.removed").count() == 1
+    assert page.locator("#wsEditDiffBody .ws-diff-row.added").count() == 1
+    assert not page.locator("#wsEditConfirmBtn").is_disabled()
+    page.click("#wsEditConfirmBtn")
+    page.wait_for_function("() => document.getElementById('wsStatus').textContent.includes('已替换 notes/new.txt')")
+    page.wait_for_function("() => document.getElementById('wsPreviewText').textContent === 'updated body'")
+    assert "updated body" not in page.locator("#wsList").inner_text()
+
+    page.click("#wsEditBtn")
+    page.fill("#wsEditOld", "missing")
+    page.fill("#wsEditNew", "x")
+    page.click("#wsEditPreviewBtn")
+    page.click("#wsEditConfirmBtn")
+    page.wait_for_selector("#wsEditError:not([hidden])")
+    assert "未找到" in page.locator("#wsEditError").inner_text()
+    page.click("#wsEditCancelBtn")
+    page.wait_for_selector("#wsPreviewCard:not([hidden])")
+
+    # Move + clobber error
+    page.click("#wsMoveBtn")
+    page.wait_for_selector("#wsMoveCard:not([hidden])")
+    page.fill("#wsMoveTo", "notes/moved.txt")
+    page.click("#wsMoveSubmitBtn")
+    page.wait_for_function("() => document.getElementById('wsStatus').textContent.includes('已移动到 notes/moved.txt')")
+    page.wait_for_function("() => document.getElementById('wsPreviewTitle').textContent === 'notes/moved.txt'")
+    ensure_ws_entry(page, "notes/moved.txt")
+    assert page.locator('#wsList .ws-entry-main[data-ws-path="notes/new.txt"]').count() == 0
+    page.click("#wsMoveBtn")
+    page.fill("#wsMoveTo", "notes/inner.txt")
+    page.click("#wsMoveSubmitBtn")
+    page.wait_for_selector("#wsMoveError:not([hidden])")
+    assert "已存在" in page.locator("#wsMoveError").inner_text()
+    page.click("#wsMoveCancelBtn")
+
+    # Delete always confirms before calling native/runtime
+    page.click("#wsDeleteBtn")
+    page.wait_for_selector("#confirmModal:not([hidden])")
+    assert page.evaluate("window.__toolCalls.filter(c => c.tool === 'delete_file').length") == 0
+    page.click("#confirmCancelBtn")
+    page.wait_for_timeout(40)
+    assert page.evaluate("window.__toolCalls.filter(c => c.tool === 'delete_file').length") == 0
+    ensure_ws_entry(page, "notes/moved.txt")
+    assert page.locator('#wsList .ws-entry-main[data-ws-path="notes/moved.txt"]').count() == 1
+    page.click("#wsDeleteBtn")
+    page.click("#confirmOkBtn")
+    page.wait_for_function("() => document.getElementById('wsStatus').textContent.includes('已删除 notes/moved.txt')")
+    assert page.evaluate("window.__toolCalls.filter(c => c.tool === 'delete_file').length") == 1
+    page.wait_for_timeout(80)
+    if page.locator("#wsMoreBtn").is_visible():
+        page.click("#wsMoreBtn")
+        page.wait_for_timeout(80)
+    assert page.locator('#wsList .ws-entry-main[data-ws-path="notes/moved.txt"]').count() == 0
+
+    # Import + navigate up to root
+    page.click("#wsImportBtn")
+    page.wait_for_function("() => document.getElementById('wsStatus').textContent.includes('已导入 imports/imported.txt')")
+    assert page.evaluate("window.__toolCalls.filter(c => c.tool === 'import_file').length") == 1
+    page.click("#wsUpBtn")
+    page.wait_for_function("() => document.getElementById('wsPathLabel').textContent === '/'")
+    page.wait_for_function("() => document.querySelectorAll('#wsList .ws-entry').length >= 2")
+    page.wait_for_selector('#wsList .ws-entry-main[data-ws-path="imports"]')
+    assert_no_horizontal_overflow(page, "preview05 workspace flow 320")
+    page.screenshot(path=str(shot_dir / "ui05-workspace-320.png"))
+    assert not errors, f"Workspace flow page errors: {errors}"
+    ctx.close()
+    print("[PASS] preview05 workspace browser: navigation, paging, import/export, create, edit diff, move, confirm delete")
+
+    # 4) Tool details + multiline /python + /files local commands at 390 (model ready: zero model calls)
+    ctx = browser.new_context(viewport={"width": 390, "height": 844})
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route(f"{BASE_URL}/**", make_route_handler(use_shims=True))
+    page.add_init_script(install_mock_host_script(
+        initial_model={"ready": True, "enabled": True, "hasKey": True, "model": "gpt-4o-mini", "host": "api.openai.com"}
+    ))
+    page.add_init_script("""
+      window.__toolCalls = [];
+      window.__shimLoadHistory = async () => ({ version: 1, activeId: '', sessions: [] });
+      window.__shimSaveHistory = async () => {};
+    """)
+    page.goto(f"{BASE_URL}/index.html", wait_until="networkidle")
+    page.wait_for_function("() => document.getElementById('modeIndicatorLabel').textContent === '严格'")
+    assert "gpt-4o-mini" in page.locator("#modelBadge").inner_text()
+
+    page.fill("#chatInput", "__TOOL_DEMO__")
+    page.click("#sendBtn")
+    page.wait_for_selector("#chatThread .msg.assistant:not(.streaming) .md-code-block")
+    tool_el = page.locator("#chatThread .tool-activity")
+    assert tool_el.count() == 1
+    tool_el.locator("summary").first.click()
+    tool_text = tool_el.inner_text()
+    assert "CSV 数值汇总" in tool_text and "128 ms" in tool_text and "已完成 2 个数值列汇总" in tool_text
+    assert "MUST_NOT_RENDER" not in tool_text and "RAW_OUTPUT_SECRET" not in tool_text
+    detail_summary = tool_el.locator(".tool-step-details-toggle")
+    assert detail_summary.count() == 1
+    detail_summary.click()
+    detail_text = tool_el.inner_text()
+    assert "输入/输出摘要" in detail_text and "已汇总 2 列，共 3 行" in detail_text
+    assert "MUST_NOT_RENDER" not in detail_text and "RAW_OUTPUT_SECRET" not in detail_text
+    model_calls_before = page.evaluate("window.__hostCalls.modelAsk.length")
+    assert model_calls_before >= 1
+
+    # Multiline /python: Enter inserts newline instead of sending; send button runs local deterministic command
+    page.fill("#chatInput", "/python")
+    page.press("#chatInput", "Enter")
+    assert page.input_value("#chatInput") == "/python\n"
+    assert page.locator("#stopBtn").is_hidden()
+    page.fill("#chatInput", "/python\nprint(1)\nprint(2)")
+    page.click("#sendBtn")
+    page.wait_for_function("() => document.querySelectorAll('#chatThread .msg.assistant:not(.streaming)').length === 2")
+    assert page.evaluate("window.__hostCalls.modelAsk.length") == model_calls_before
+    local_cmds = page.evaluate("window.__agentLocalCommands")
+    assert local_cmds[-1]["kind"] == "python" and "print(1)" in local_cmds[-1]["text"]
+    assert "python-output" in page.locator("#chatThread .msg.assistant").nth(1).inner_text()
+    py_tool = page.locator("#chatThread .tool-activity").nth(1)
+    py_tool.locator("summary").first.click()
+    assert "Python 脚本" in py_tool.inner_text() and "20 ms" in py_tool.inner_text()
+    py_tool.locator(".tool-step-details-toggle").click()
+    assert "输出 2 行，退出码 0" in py_tool.inner_text()
+
+    # /files explicit local command: no model call
+    page.fill("#chatInput", "/files notes/page.txt")
+    page.click("#sendBtn")
+    page.wait_for_function("() => document.querySelectorAll('#chatThread .msg.assistant:not(.streaming)').length === 3")
+    assert page.evaluate("window.__hostCalls.modelAsk.length") == model_calls_before
+    assert page.evaluate("window.__agentLocalCommands")[-1]["kind"] == "files"
+    assert "readme.txt" in page.locator("#chatThread .msg.assistant").nth(2).inner_text()
+
+    # Regenerating a /files turn must not auto-replay; composer filled for manual send
+    local_count_before = page.evaluate("window.__agentLocalCommands.length")
+    page.locator("#chatThread .msg.assistant").nth(2).get_by_role("button", name="创建分支并重新生成此回复").click()
+    page.wait_for_timeout(100)
+    assert page.input_value("#chatInput") == "/files notes/page.txt"
+    assert page.evaluate("window.__agentLocalCommands.length") == local_count_before
+    assert page.evaluate("window.__hostCalls.modelAsk.length") == model_calls_before
+    assert_no_horizontal_overflow(page, "preview05 local commands 390")
+    assert not errors, f"Local commands page errors: {errors}"
+    ctx.close()
+    print("[PASS] preview05 collapsible tool details/timings, multiline /python & /files local commands without model calls")
+
+    # 5) Session task progress scoping/hydration, 16000-char input, clear error + stop cancelling both bridges (320)
+    ctx = browser.new_context(viewport={"width": 320, "height": 568})
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route(f"{BASE_URL}/**", make_route_handler(use_shims=True))
+    page.add_init_script(install_mock_host_script())
+    page.add_init_script("""
+      window.__toolCalls = [];
+      window.__savedStates = [];
+      window.__shimLoadHistory = async () => ({ version: 1, activeId: '', sessions: [] });
+      window.__shimSaveHistory = async (state) => { window.__savedStates.push(JSON.parse(JSON.stringify(state))); };
+    """)
+    page.goto(f"{BASE_URL}/index.html", wait_until="networkidle")
+    page.wait_for_function("() => document.getElementById('modeIndicatorLabel').textContent === '严格'")
+    assert page.locator("#taskProgress").is_hidden()
+
+    # Send one committed message so the session appears in history
+    page.fill("#chatInput", "你好任务")
+    page.click("#sendBtn")
+    page.wait_for_selector("#chatThread .msg.assistant:not(.streaming)")
+    sid1 = page.evaluate("window.__getLatestSessionId()")
+    page.evaluate("""(sid) => window.__setMockTodos(sid, [
+      { text: '读取工作区', status: 'done' },
+      { text: '整理结果', status: 'doing' },
+      { text: '输出报告', status: 'pending' },
+    ])""", sid1)
+    page.wait_for_selector("#taskProgress:not([hidden])")
+    label = page.locator("#taskProgressLabel").inner_text()
+    assert "任务进度 1/3" in label and "进行中：整理结果" in label
+    page.locator("#taskProgress summary").click()
+    page.wait_for_function("() => document.querySelectorAll('#taskProgressList .task-item').length === 3")
+    assert page.locator("#taskProgressList .task-item.done").count() == 1
+    assert page.locator("#taskProgressList .task-item.doing").count() == 1
+    assert page.locator("#taskProgressList .task-item.pending").count() == 1
+    assert_no_horizontal_overflow(page, "preview05 task progress 320")
+
+    # New chat hides tasks; events are scoped per session; switching back hydrates via todo_list
+    page.click("#newChatBtn")
+    page.wait_for_function("() => document.getElementById('taskProgress').hidden === true")
+    sid2 = page.evaluate("window.__getLatestSessionId()")
+    assert sid2 != sid1
+    page.evaluate("(sid) => window.__setMockTodos(sid, [{ text: '别的会话任务', status: 'doing' }])", sid1)
+    page.wait_for_timeout(60)
+    assert page.locator("#taskProgress").is_hidden()
+    page.click("#historyBtn")
+    page.wait_for_selector("#historyDrawer:not([hidden])")
+    page.locator("#historyList .history-item .history-item-main").first.click()
+    page.wait_for_selector("#taskProgress:not([hidden])")
+    page.wait_for_function("() => document.getElementById('taskProgressLabel').textContent.includes('别的会话任务')")
+    page.click("#closeHistoryBtn") if page.locator("#historyDrawer:not([hidden])").count() else None
+
+    # 16000-character input is allowed and sent
+    assert page.get_attribute("#chatInput", "maxlength") == "16000"
+    long_text = "a" * 16000
+    page.fill("#chatInput", long_text)
+    assert page.evaluate("document.getElementById('chatInput').value.length") == 16000
+    page.click("#sendBtn")
+    page.wait_for_function("() => document.querySelectorAll('#chatThread .msg.assistant:not(.streaming)').length >= 2")
+    saved = page.evaluate("window.__savedStates[window.__savedStates.length - 1]")
+    active_saved = [s for s in saved["sessions"] if s["id"] == sid1]
+    assert active_saved, "Active session must be persisted"
+    user_msgs = [m for m in active_saved[0]["messages"] if m["role"] == "user"]
+    assert len(user_msgs[-1]["text"]) == 16000, "16000-char text must be preserved in history"
+    assert_no_horizontal_overflow(page, "preview05 long input 320")
+
+    # Stop cancels both bridge pending work and tool client; error is clear and cleared on new chat
+    page.evaluate("() => { window.__mockLinuxHandler = function () {}; }")
+    cancel_before = page.evaluate("window.__hostCalls.cancel.length")
+    page.fill("#chatInput", "/linux sleep 99")
+    page.click("#sendBtn")
+    page.wait_for_selector("#stopBtn:not([hidden])")
+    page.click("#stopBtn")
+    page.wait_for_selector(".error-card.cancelled")
+    assert "已取消" in page.locator(".error-card.cancelled").inner_text()
+    assert page.evaluate("window.__hostCalls.cancel.length") > cancel_before
+    assert page.evaluate("window.__toolCalls.some(c => c.tool === '@cancel')")
+    assert page.input_value("#chatInput") == "/linux sleep 99"
+    page.click("#newChatBtn")
+    page.wait_for_timeout(80)
+    assert page.locator(".error-card").count() == 0
+    assert not errors, f"Task/stop page errors: {errors}"
+    ctx.close()
+    print("[PASS] preview05 session task progress, 16000-char input, clear errors and stop cancelling tool client")
 
 
 def main() -> int:
@@ -884,6 +1657,7 @@ def main() -> int:
         browser = p.chromium.launch(**launch_kwargs)
         try:
             run_shimmed_ux_suite(browser, shot_dir)
+            run_preview05_suite(browser, shot_dir)
             run_real_shared_modules_integration(browser, shot_dir)
         finally:
             browser.close()

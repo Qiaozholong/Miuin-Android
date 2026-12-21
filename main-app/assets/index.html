@@ -7,6 +7,7 @@
 <title>Miuin · 日常对话</title>
 <link rel="stylesheet" href="./render.css">
 <link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./style-preview05.css">
 </head>
 <body>
 <div id="app" class="app-shell">
@@ -44,6 +45,18 @@
     </button>
 
     <div class="top-right-actions">
+      <button
+        id="modeIndicatorBtn"
+        class="mode-chip"
+        type="button"
+        data-mode="pending"
+        aria-label="工具权限：读取中，点击管理"
+        title="工具权限"
+      >
+        <span class="mode-chip-dot" aria-hidden="true"></span>
+        <span id="modeIndicatorLabel" class="mode-chip-label">工具</span>
+      </button>
+
       <button
         id="toolsBtn"
         class="icon-btn"
@@ -120,6 +133,16 @@
       <span id="activityText" class="activity-text"></span>
     </div>
 
+    <!-- Session Task Progress (tool-client todo events, per session, never persisted) -->
+    <details id="taskProgress" class="task-progress" hidden>
+      <summary class="task-progress-summary">
+        <span class="task-progress-dot" aria-hidden="true"></span>
+        <span id="taskProgressLabel" class="task-progress-label"></span>
+        <span class="task-progress-chevron" aria-hidden="true">▾</span>
+      </summary>
+      <div id="taskProgressList" class="task-progress-list" role="list" aria-label="当前会话任务进度"></div>
+    </details>
+
     <!-- Floating Bottom Composer -->
     <div class="composer-dock">
       <!-- Attached File Pill (hidden unless a file is attached; never persisted to history) -->
@@ -153,6 +176,7 @@
         <textarea
           id="chatInput"
           rows="1"
+          maxlength="16000"
           placeholder="给 Miuin 发消息…"
           autocomplete="off"
         ></textarea>
@@ -221,11 +245,14 @@
     </header>
 
     <nav class="sheet-tabs" role="tablist" aria-label="工具分类">
-      <button id="toolsTabGeneral" class="sheet-tab active" type="button" role="tab" aria-selected="true" aria-controls="toolsPaneGeneral" data-sheet-tab="general">
-        文件与环境
+      <button id="toolsTabGeneral" class="sheet-tab active" type="button" role="tab" aria-selected="true" aria-controls="toolsPaneGeneral" data-sheet-tab="general" aria-label="文件与环境">
+        环境
       </button>
-      <button id="toolsTabSandbox" class="sheet-tab" type="button" role="tab" aria-selected="false" aria-controls="toolsPaneSandbox" data-sheet-tab="sandbox">
-        隔离沙盒
+      <button id="toolsTabWorkspace" class="sheet-tab" type="button" role="tab" aria-selected="false" aria-controls="toolsPaneWorkspace" data-sheet-tab="workspace" aria-label="工作区文件">
+        工作区
+      </button>
+      <button id="toolsTabSandbox" class="sheet-tab" type="button" role="tab" aria-selected="false" aria-controls="toolsPaneSandbox" data-sheet-tab="sandbox" aria-label="隔离沙盒">
+        沙盒
       </button>
     </nav>
 
@@ -269,7 +296,24 @@
           <button id="runtimeOpenBtn" class="mint-pill-btn" type="button" hidden>打开 Miuin Runtime</button>
           <button id="runtimeRecheckBtn" class="soft-pill-btn" type="button">重新检测</button>
         </div>
-        <p class="tool-card-footnote">在对话中输入 <code>/linux &lt;单行命令&gt;</code> 可显式执行命令；每次执行均需原生弹窗确认，不会自动重放。</p>
+        <p id="runtimePolicyHint" class="tool-card-footnote runtime-policy-hint" hidden></p>
+        <p class="tool-card-footnote">在对话中输入 <code>/linux &lt;单行命令&gt;</code> 可显式执行命令；是否弹窗由权限模式和已有授权决定。</p>
+      </section>
+
+      <!-- Tool Policy Management Section -->
+      <section class="tool-card" id="policyCard">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">工具权限</h3>
+          <span id="policyModePill" class="status-pill">读取中</span>
+        </div>
+        <p id="policyDesc" class="tool-card-desc">正在读取工具权限设置…</p>
+        <p id="policyBudget" class="tool-card-footnote"></p>
+        <p id="policyStatus" class="tool-card-footnote policy-status" role="status" aria-live="polite"></p>
+        <div class="tool-btn-row">
+          <button id="managePolicyBtn" class="mint-pill-btn" type="button">管理工具权限</button>
+          <button id="refreshPolicyBtn" class="soft-pill-btn" type="button">重新读取</button>
+        </div>
+        <p class="tool-card-footnote">模式、会话/永久授权、超时与每回合预算均在原生设置中管理；工作区、Shell 与 Python 等工具结果可能发送给已启用模型服务商，请勿处理敏感数据。</p>
       </section>
 
       <!-- Model & Connection Section -->
@@ -359,6 +403,129 @@
         <pre id="sandboxOutput" class="result-pre">点击「运行沙盒」查看返回结果。</pre>
       </div>
     </div>
+
+    <!-- Pane 3: Workspace Browser -->
+    <div id="toolsPaneWorkspace" class="sheet-body" role="tabpanel" aria-labelledby="toolsTabWorkspace" hidden>
+      <section id="wsUnavailableCard" class="tool-card ws-unavailable" hidden>
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">工作区暂不可用</h3>
+          <span id="wsUnavailablePill" class="status-pill warn">检测中</span>
+        </div>
+        <p id="wsUnavailableDesc" class="tool-card-desc"></p>
+        <div class="tool-btn-row">
+          <button id="wsOpenRuntimeBtn" class="soft-pill-btn" type="button" hidden>打开 Runtime</button>
+          <button id="wsManagePolicyBtn" class="soft-pill-btn" type="button" hidden>管理工具权限</button>
+          <button id="wsRetryBtn" class="soft-pill-btn" type="button" hidden>重新检测</button>
+        </div>
+      </section>
+
+      <div id="wsBrowser" class="ws-browser">
+        <section class="tool-card ws-path-card">
+          <div class="ws-path-row">
+            <button id="wsUpBtn" class="soft-pill-btn" type="button" aria-label="返回上一级目录">↑ 上一级</button>
+            <span id="wsPathLabel" class="ws-path-label" title="工作区根目录">/</span>
+          </div>
+          <div class="tool-btn-row">
+            <button id="wsRefreshBtn" class="soft-pill-btn" type="button">刷新</button>
+            <button id="wsImportBtn" class="soft-pill-btn" type="button">导入文件</button>
+            <button id="wsCreateBtn" class="mint-pill-btn" type="button">新建文件</button>
+          </div>
+          <p id="wsStatus" class="ws-status" role="status" aria-live="polite" hidden></p>
+        </section>
+
+        <section id="wsPreviewCard" class="tool-card ws-panel" hidden>
+          <div class="tool-card-head">
+            <h3 id="wsPreviewTitle" class="tool-card-title ws-file-title">文件预览</h3>
+            <button id="wsPreviewCloseBtn" class="mini-pill-btn" type="button">关闭</button>
+          </div>
+          <p id="wsPreviewMeta" class="tool-card-hint"></p>
+          <div class="tool-btn-row">
+            <button id="wsExportBtn" class="soft-pill-btn" type="button">导出</button>
+            <button id="wsEditBtn" class="soft-pill-btn" type="button">编辑</button>
+            <button id="wsMoveBtn" class="soft-pill-btn" type="button">移动</button>
+            <button id="wsDeleteBtn" class="soft-pill-btn danger" type="button">删除</button>
+          </div>
+          <div class="ws-pager">
+            <button id="wsPrevPageBtn" class="mini-pill-btn" type="button">上一页</button>
+            <span id="wsPageInfo" class="ws-page-info"></span>
+            <button id="wsNextPageBtn" class="mini-pill-btn" type="button">下一页</button>
+          </div>
+          <p id="wsPreviewError" class="ws-error" role="alert" hidden></p>
+          <pre id="wsPreviewText" class="ws-preview-text"></pre>
+        </section>
+
+        <section id="wsCreateCard" class="tool-card ws-panel" hidden>
+          <div class="tool-card-head">
+            <h3 class="tool-card-title">新建文件</h3>
+            <button id="wsCreateCloseBtn" class="mini-pill-btn" type="button">关闭</button>
+          </div>
+          <label class="ws-field-label" for="wsCreatePath">文件路径（相对工作区）</label>
+          <input id="wsCreatePath" class="ws-input" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="例如 notes/hello.txt">
+          <label class="ws-field-label" for="wsCreateText">文件内容（UTF-8 文本）</label>
+          <textarea id="wsCreateText" class="ws-textarea" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+          <p id="wsCreateCount" class="tool-card-hint"></p>
+          <p id="wsCreateError" class="ws-error" role="alert" hidden></p>
+          <div class="tool-btn-row">
+            <button id="wsCreateSubmitBtn" class="mint-pill-btn" type="button">创建文件</button>
+            <button id="wsCreateCancelBtn" class="soft-pill-btn" type="button">取消</button>
+          </div>
+        </section>
+
+        <section id="wsEditCard" class="tool-card ws-panel" hidden>
+          <div class="tool-card-head">
+            <h3 class="tool-card-title">编辑文件</h3>
+            <button id="wsEditCloseBtn" class="mini-pill-btn" type="button">关闭</button>
+          </div>
+          <p id="wsEditPathLabel" class="tool-card-hint ws-file-title"></p>
+          <p class="tool-card-desc">仅替换文件中唯一匹配的原文片段，不会覆盖其他内容；确认前先预览差异。</p>
+          <div class="ws-field-head">
+            <label class="ws-field-label" for="wsEditOld">原文片段</label>
+            <button id="wsEditUsePreviewBtn" class="mini-pill-btn" type="button">填入当前预览</button>
+          </div>
+          <textarea id="wsEditOld" class="ws-textarea" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+          <label class="ws-field-label" for="wsEditNew">替换为</label>
+          <textarea id="wsEditNew" class="ws-textarea" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+          <p id="wsEditError" class="ws-error" role="alert" hidden></p>
+          <div class="tool-btn-row">
+            <button id="wsEditPreviewBtn" class="soft-pill-btn" type="button">预览差异</button>
+            <button id="wsEditConfirmBtn" class="mint-pill-btn" type="button" disabled>确认替换</button>
+            <button id="wsEditCancelBtn" class="soft-pill-btn" type="button">取消</button>
+          </div>
+          <div id="wsEditDiff" class="ws-diff" hidden>
+            <p id="wsEditDiffMeta" class="tool-card-hint"></p>
+            <div id="wsEditDiffBody" class="ws-diff-body" role="list" aria-label="修改差异预览"></div>
+          </div>
+        </section>
+
+        <section id="wsMoveCard" class="tool-card ws-panel" hidden>
+          <div class="tool-card-head">
+            <h3 class="tool-card-title">移动文件</h3>
+            <button id="wsMoveCloseBtn" class="mini-pill-btn" type="button">关闭</button>
+          </div>
+          <p id="wsMoveFromLabel" class="tool-card-hint ws-file-title"></p>
+          <label class="ws-field-label" for="wsMoveTo">目标路径（相对工作区，不覆盖已有文件）</label>
+          <input id="wsMoveTo" class="ws-input" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="例如 archive/old.txt">
+          <p id="wsMoveError" class="ws-error" role="alert" hidden></p>
+          <div class="tool-btn-row">
+            <button id="wsMoveSubmitBtn" class="mint-pill-btn" type="button">确认移动</button>
+            <button id="wsMoveCancelBtn" class="soft-pill-btn" type="button">取消</button>
+          </div>
+        </section>
+
+        <section class="tool-card ws-list-card">
+          <div class="tool-card-head">
+            <h3 class="tool-card-title">文件列表</h3>
+            <span id="wsListHint" class="tool-card-hint"></span>
+          </div>
+          <p class="tool-card-desc">文件均位于工作区 <code>/workspace</code> 内，路径相对于工作区根目录。</p>
+          <div id="wsList" class="ws-list" role="list" aria-label="工作区文件列表"></div>
+          <p id="wsListError" class="ws-error" role="alert" hidden></p>
+          <div class="tool-btn-row">
+            <button id="wsMoreBtn" class="soft-pill-btn" type="button" hidden>加载更多</button>
+          </div>
+        </section>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -376,7 +543,7 @@
     <div class="modal-body">
       <p id="editBranchNote" class="modal-note">原对话将完整保留；修改后的内容会从此处创建新的分支对话并重新发送。</p>
       <label class="sr-only" for="editTextarea">修改消息内容</label>
-      <textarea id="editTextarea" class="edit-textarea" rows="4"></textarea>
+      <textarea id="editTextarea" class="edit-textarea" rows="4" maxlength="16000"></textarea>
     </div>
     <footer class="modal-foot">
       <button id="editCancelBtn" class="soft-pill-btn" type="button">取消</button>

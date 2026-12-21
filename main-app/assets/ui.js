@@ -1,14 +1,14 @@
-// Miuin Android 0.9.0-preview04 — Mobile Daily-Use Chat UI Controller (ESM)
-// Imports shared persistence ({ loadHistory, saveHistory } from ./history.js),
-// safe Markdown ({ renderMarkdown } from ./render.js), agent ({ createAgent } from ./agent.js),
-// and native bridge (./bridge.js). Pure DOM text nodes only; never renders raw tool args/output.
+// Miuin Android 0.9.0-preview05 — Mobile Daily-Use Chat UI Orchestration (ESM)
+// This module only binds DOM events and renders state. Portable state and data flow live in
+// render-independent controllers:
+//   - ui-chat-controller.js  (sessions, history, turns, streaming, branching)
+//   - ui-tools-controller.js (shared tool client, policy, session sync, task progress)
+//   - ui-workspace-controller.js (workspace navigation, preview/paging, create/edit/move/delete)
+// Views (view-*.js) render DOM with text nodes only; raw tool args/output are never rendered.
 
-import { createAgent } from './agent.js';
-import { loadHistory, saveHistory } from './history.js';
 import { renderMarkdown } from './render.js';
 import {
   run,
-  linux,
   pick,
   save,
   cancel,
@@ -20,20 +20,13 @@ import {
   modelStatus,
   openSettings,
   openRuntime,
-  askModel,
   LIMITS,
   utf8ByteLength,
 } from './bridge.js';
-import {
-  HISTORY_LIMITS,
-  createSessionId,
-  deriveSessionTitle,
-  deriveBranchTitle,
-  normalizeLoadedStore,
-  extractCompletedPairs,
-  buildPersistableStore,
-  renderHistoryList,
-} from './view-history.js';
+import { createChatController, getLocalCommandKind } from './ui-chat-controller.js';
+import { createToolsController } from './ui-tools-controller.js';
+import { createWorkspaceController } from './ui-workspace-controller.js';
+import { workspaceAvailability } from './ui-tool-policy.js';
 import {
   getFriendlyToolName,
   formatBytes,
@@ -44,6 +37,10 @@ import {
   buildMessageNode,
   buildErrorCard,
 } from './view-chat.js';
+import { renderHistoryList } from './view-history.js';
+import { renderTaskProgress } from './view-tasks.js';
+import { renderToolsPolicy } from './view-tools.js';
+import { createWorkspaceView } from './view-workspace.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -52,6 +49,8 @@ const historyBtn = $('#historyBtn');
 const settingsBtn = $('#settingsBtn');
 const modelDot = $('#modelDot');
 const modelBadge = $('#modelBadge');
+const modeIndicatorBtn = $('#modeIndicatorBtn');
+const modeIndicatorLabel = $('#modeIndicatorLabel');
 const toolsBtn = $('#toolsBtn');
 const toolsIndicator = $('#toolsIndicator');
 const newChatBtn = $('#newChatBtn');
@@ -68,6 +67,12 @@ const chatNoticeClose = $('#chatNoticeClose');
 const chatThread = $('#chatThread');
 const activityStrip = $('#activityStrip');
 const activityText = $('#activityText');
+
+// Session Task Progress
+const taskProgressEl = $('#taskProgress');
+const taskProgressLabel = $('#taskProgressLabel');
+const taskProgressList = $('#taskProgressList');
+const taskEls = { root: taskProgressEl, label: taskProgressLabel, list: taskProgressList };
 
 const attachStrip = $('#attachStrip');
 const attachName = $('#attachName');
@@ -93,8 +98,10 @@ const toolsSheet = $('#toolsSheet');
 const closeToolsBtn = $('#closeToolsBtn');
 const sheetTabBtns = Array.from(document.querySelectorAll('[data-sheet-tab]'));
 const toolsPaneGeneral = $('#toolsPaneGeneral');
+const toolsPaneWorkspace = $('#toolsPaneWorkspace');
 const toolsPaneSandbox = $('#toolsPaneSandbox');
 
+// General pane: Files / Runtime / Policy / Model
 const toolsFileEmpty = $('#toolsFileEmpty');
 const toolsFileLoaded = $('#toolsFileLoaded');
 const toolsFileName = $('#toolsFileName');
@@ -109,11 +116,94 @@ const runtimeStatePill = $('#runtimeStatePill');
 const runtimeStatusDesc = $('#runtimeStatusDesc');
 const runtimeOpenBtn = $('#runtimeOpenBtn');
 const runtimeRecheckBtn = $('#runtimeRecheckBtn');
+const runtimePolicyHint = $('#runtimePolicyHint');
+
+const policyCard = $('#policyCard');
+const policyModePill = $('#policyModePill');
+const policyDesc = $('#policyDesc');
+const policyBudget = $('#policyBudget');
+const policyStatus = $('#policyStatus');
+const managePolicyBtn = $('#managePolicyBtn');
+const refreshPolicyBtn = $('#refreshPolicyBtn');
 
 const toolsModelStatePill = $('#toolsModelStatePill');
 const toolsModelDesc = $('#toolsModelDesc');
 const toolsSettingsBtn = $('#toolsSettingsBtn');
 const toolsHostStatus = $('#toolsHostStatus');
+
+const policyEls = {
+  modeIndicatorBtn,
+  modeIndicatorLabel,
+  policyModePill,
+  policyDesc,
+  policyBudget,
+  policyStatus,
+  managePolicyBtn,
+  refreshPolicyBtn,
+  runtimePolicyHint,
+};
+
+// Workspace pane elements
+const wsEls = {
+  unavailableCard: $('#wsUnavailableCard'),
+  unavailablePill: $('#wsUnavailablePill'),
+  unavailableDesc: $('#wsUnavailableDesc'),
+  openRuntimeBtn: $('#wsOpenRuntimeBtn'),
+  managePolicyBtn: $('#wsManagePolicyBtn'),
+  retryBtn: $('#wsRetryBtn'),
+  browser: $('#wsBrowser'),
+  pathLabel: $('#wsPathLabel'),
+  upBtn: $('#wsUpBtn'),
+  refreshBtn: $('#wsRefreshBtn'),
+  importBtn: $('#wsImportBtn'),
+  createBtn: $('#wsCreateBtn'),
+  status: $('#wsStatus'),
+  previewCard: $('#wsPreviewCard'),
+  previewTitle: $('#wsPreviewTitle'),
+  previewMeta: $('#wsPreviewMeta'),
+  previewCloseBtn: $('#wsPreviewCloseBtn'),
+  exportBtn: $('#wsExportBtn'),
+  editBtn: $('#wsEditBtn'),
+  moveBtn: $('#wsMoveBtn'),
+  deleteBtn: $('#wsDeleteBtn'),
+  prevPageBtn: $('#wsPrevPageBtn'),
+  nextPageBtn: $('#wsNextPageBtn'),
+  pageInfo: $('#wsPageInfo'),
+  previewError: $('#wsPreviewError'),
+  previewText: $('#wsPreviewText'),
+  createCard: $('#wsCreateCard'),
+  createCloseBtn: $('#wsCreateCloseBtn'),
+  createPath: $('#wsCreatePath'),
+  createText: $('#wsCreateText'),
+  createCount: $('#wsCreateCount'),
+  createError: $('#wsCreateError'),
+  createSubmitBtn: $('#wsCreateSubmitBtn'),
+  createCancelBtn: $('#wsCreateCancelBtn'),
+  editCard: $('#wsEditCard'),
+  editCloseBtn: $('#wsEditCloseBtn'),
+  editPathLabel: $('#wsEditPathLabel'),
+  editUsePreviewBtn: $('#wsEditUsePreviewBtn'),
+  editOld: $('#wsEditOld'),
+  editNew: $('#wsEditNew'),
+  editError: $('#wsEditError'),
+  editPreviewBtn: $('#wsEditPreviewBtn'),
+  editConfirmBtn: $('#wsEditConfirmBtn'),
+  editCancelBtn: $('#wsEditCancelBtn'),
+  editDiff: $('#wsEditDiff'),
+  editDiffMeta: $('#wsEditDiffMeta'),
+  editDiffBody: $('#wsEditDiffBody'),
+  moveCard: $('#wsMoveCard'),
+  moveCloseBtn: $('#wsMoveCloseBtn'),
+  moveFromLabel: $('#wsMoveFromLabel'),
+  moveTo: $('#wsMoveTo'),
+  moveError: $('#wsMoveError'),
+  moveSubmitBtn: $('#wsMoveSubmitBtn'),
+  moveCancelBtn: $('#wsMoveCancelBtn'),
+  list: $('#wsList'),
+  listHint: $('#wsListHint'),
+  listError: $('#wsListError'),
+  moreBtn: $('#wsMoreBtn'),
+};
 
 // Sandbox (inside Tools Sheet)
 const exampleButtons = Array.from(document.querySelectorAll('[data-example]'));
@@ -155,6 +245,63 @@ const previewBody = $('#previewBody');
 const modalCopyBtn = $('#modalCopyBtn');
 const modalExportBtn = $('#modalExportBtn');
 const modalCloseBtn = $('#modalCloseBtn');
+
+// ==================== Shared Controllers ====================
+let chatController = null;
+const toolsController = createToolsController({
+  getSessionId: () => (chatController ? chatController.getActiveSessionId() : '') || '',
+});
+chatController = createChatController({
+  toolClient: toolsController.client,
+  beforeTurn: (sessionId) => toolsController.ensureSession(sessionId),
+});
+const workspaceController = createWorkspaceController({
+  client: toolsController.client,
+  getAvailability: () => workspaceAvailability(toolsController.getState()),
+});
+
+// ==================== UI-Only Transient State ====================
+let activeSessionId = '';
+let modelState = { ready: false, enabled: false, hasKey: false, model: '', host: '' };
+
+let runtimeState = { state: 'unknown', ready: false, installed: false, message: '' };
+
+// Memory-only UI metadata per session (artifacts, tool summaries, attachment tags) — NEVER persisted
+const sessionUiMeta = new Map();
+
+let currentFile = null; // null | { name: string, text: string } — memory only, never persisted
+
+let chatBusy = false;
+let chatBusyKind = '';
+let activeTurnId = 0;
+let visibilityEpoch = 0;
+let turnToolTimeline = null; // { turnId }
+let activePortraitTicket = null;
+let activeTurnTicket = null; // { turnId, ticket, visibilityEpoch }
+let activeStream = null; // { turnId, row, bubble, text, rafId }
+let activeToolView = null; // { turnId, card, mounted }
+let optimisticRow = null;
+let activeErrorCard = null;
+
+let stickToBottom = true;
+let noticeTimer = 0;
+let activeToolsTab = 'general';
+
+// Adaptive portrait state
+let portraitCollapsed = false;
+let inputFocused = false;
+let maxObservedHeight = typeof window !== 'undefined' ? window.innerHeight || 800 : 800;
+
+// Sandbox state
+let sandboxBusy = false;
+let sandboxRunSeq = 0;
+let lastSandboxResultText = '';
+
+// Modal states
+let pendingEditIndex = null;
+let pendingConfirmAction = null;
+let modalExportPayload = null;
+let modalPreviewText = '';
 
 const SANDBOX_EXAMPLES = Object.freeze({
   reduce: {
@@ -223,73 +370,9 @@ const SANDBOX_EXAMPLES = Object.freeze({
   },
 });
 
-// ==================== Application State ====================
-let agent = null;
-let agentEpoch = 0;
-
-let modelState = { ready: false, enabled: false, hasKey: false, model: '', host: '' };
-let hasInitializedModelStatus = false;
-let activeModelTargetKey = 'offline';
-
-let runtimeState = { state: 'unknown', ready: false, installed: false, message: '' };
-
-/** @type {Array<{ id: string, title: string, updatedAt: number, messages: Array<{ role: 'user'|'assistant', text: string }> }>} */
-let sessions = [];
-let activeSessionId = '';
-let historyReady = false;
-let historyLoadFailed = false;
-let historyLoadPromise = Promise.resolve();
-
-// Memory-only UI metadata per session (artifacts, tool summaries, attachment tags) — NEVER persisted
-const sessionUiMeta = new Map();
-
-let currentFile = null; // null | { name: string, text: string } — memory only, never persisted
-
-let chatBusy = false;
-let chatBusyIsLinux = false;
-let chatEpoch = 0;
-let turnSeq = 0;
-let activeTurnSeq = 0;
-let visibilityEpoch = 0;
-let activePortraitTicket = null;
-let activeStream = null; // { epoch, turnSeq, row, bubble, text, rafId }
-let activeToolView = null; // { epoch, turnSeq, card, mounted }
-let activeErrorCard = null;
-
-let stickToBottom = true;
-let noticeTimer = 0;
-
-// Adaptive portrait state
-let portraitCollapsed = false;
-let inputFocused = false;
-let maxObservedHeight = typeof window !== 'undefined' ? window.innerHeight || 800 : 800;
-
-// Sandbox state
-let sandboxBusy = false;
-let sandboxRunSeq = 0;
-let lastSandboxResultText = '';
-
-// Modal states
-let pendingEditIndex = null;
-let pendingConfirmAction = null;
-let modalExportPayload = null;
-let modalPreviewText = '';
-
 // ==================== Helpers ====================
-function isLinuxLikeCommand(text) {
-  return typeof text === 'string' && /^\s*\/linux(?:\s|$)/i.test(text);
-}
-
-function getModelTargetKey(st) {
-  if (!st || !st.ready || !isModelBridgeAvailable()) {
-    return 'offline';
-  }
-  const host = typeof st.host === 'string' ? st.host.trim().toLowerCase() : '';
-  return `online:${host}`;
-}
-
 function getActiveSession() {
-  return sessions.find((s) => s.id === activeSessionId) || null;
+  return chatController.getActiveSession();
 }
 
 function ensureSessionMetaMap(sessionId) {
@@ -299,6 +382,24 @@ function ensureSessionMetaMap(sessionId) {
     sessionUiMeta.set(sessionId, map);
   }
   return map;
+}
+
+function findPortraitDialog() {
+  try {
+    const win = portraitFrame && portraitFrame.contentWindow;
+    const dlg = win && win.miuin && win.miuin.dialog;
+    if (
+      dlg &&
+      typeof dlg.begin === 'function' &&
+      typeof dlg.play === 'function' &&
+      typeof dlg.clear === 'function'
+    ) {
+      return dlg;
+    }
+  } catch (_) {
+    // Iframe still loading or inaccessible
+  }
+  return null;
 }
 
 function showNotice(text, tone = '', autoHideMs = 4200) {
@@ -344,30 +445,31 @@ function scrollThreadToBottom(force = false) {
 
 function autoResizeComposer() {
   chatInput.style.height = 'auto';
-  const maxH = window.innerHeight <= 540 ? 76 : 112;
+  const maxH = window.innerHeight <= 540 ? 96 : 132;
   const next = Math.min(Math.max(chatInput.scrollHeight, 36), maxH);
   chatInput.style.height = `${next}px`;
 }
 
-// ==================== Portrait Controls & Legacy Compatibility ====================
-function getPortraitDialog() {
-  try {
-    const win = portraitFrame && portraitFrame.contentWindow;
-    const dlg = win && win.miuin && win.miuin.dialog;
-    if (
-      dlg &&
-      typeof dlg.begin === 'function' &&
-      typeof dlg.play === 'function' &&
-      typeof dlg.clear === 'function'
-    ) {
-      return dlg;
-    }
-  } catch (_) {
-    // Iframe still loading or inaccessible
-  }
-  return null;
+function setChatBusy(busy, kind = '') {
+  chatBusy = Boolean(busy);
+  chatBusyKind = chatBusy ? kind : '';
+  chatInput.readOnly = chatBusy;
+  sendBtn.hidden = chatBusy;
+  sendBtn.disabled = chatBusy;
+  stopBtn.hidden = !chatBusy;
+  stopBtn.setAttribute(
+    'aria-label',
+    chatBusyKind === 'local-linux'
+      ? '停止 Linux 命令'
+      : chatBusyKind === 'local-python'
+        ? '停止 Python 脚本'
+        : chatBusyKind === 'local-files'
+          ? '停止读取文件'
+          : '停止生成'
+  );
 }
 
+// ==================== Portrait Controls & Legacy Compatibility ====================
 function adaptEmbeddedPortraitChrome() {
   try {
     const win = portraitFrame && portraitFrame.contentWindow;
@@ -406,7 +508,7 @@ function adaptEmbeddedPortraitChrome() {
     }
     win.dispatchEvent(new Event('resize'));
   } catch (_) {
-    // Ignore if iframe is still loading
+    // Ignore iframe still loading
   }
 }
 
@@ -422,7 +524,7 @@ function notifyPortraitResize() {
 function safeClearPortrait() {
   activePortraitTicket = null;
   try {
-    const dlg = getPortraitDialog();
+    const dlg = findPortraitDialog();
     if (dlg) dlg.clear();
   } catch (_) {
     // Ignore portrait clear errors
@@ -458,33 +560,32 @@ function setPortraitCollapsed(collapsed) {
   }
 }
 
-// ==================== Streaming & Agent Management ====================
-function createNativeModelAdapter(boundEpoch) {
-  return async function nativeModel({ messages, tools }) {
-    const boundTurn = activeTurnSeq;
-    const response = await askModel(messages, tools, (ev) => {
-      if (boundEpoch !== chatEpoch || boundTurn !== activeTurnSeq) return;
-      if (ev && ev.type === 'delta' && typeof ev.text === 'string') {
-        appendStreamDelta(boundEpoch, boundTurn, ev.text);
-      }
-    });
-    if (
-      boundEpoch === chatEpoch &&
-      boundTurn === activeTurnSeq &&
-      response &&
-      Array.isArray(response.toolCalls) &&
-      response.toolCalls.length > 0
-    ) {
-      clearActiveStream();
-    }
-    return response;
-  };
+// ==================== Chat Event Rendering (View Layer) ====================
+function clearActiveErrorCard() {
+  if (activeErrorCard && activeErrorCard.parentNode) {
+    activeErrorCard.parentNode.removeChild(activeErrorCard);
+  }
+  activeErrorCard = null;
+}
+
+function clearStreamDom() {
+  if (!activeStream) return;
+  if (activeStream.rafId) {
+    window.cancelAnimationFrame(activeStream.rafId);
+    activeStream.rafId = 0;
+  }
+  if (activeStream.row && activeStream.row.parentNode) {
+    activeStream.row.parentNode.removeChild(activeStream.row);
+  }
+  activeStream.row = null;
+  activeStream.bubble = null;
+  activeStream.text = '';
 }
 
 function flushStreamRender(holder) {
   if (!holder) return;
   holder.rafId = 0;
-  if (holder !== activeStream || holder.epoch !== chatEpoch || holder.turnSeq !== activeTurnSeq) return;
+  if (holder !== activeStream || holder.turnId !== activeTurnId) return;
   if (!holder.row) {
     const { article, bubble } = buildMessageNode({
       role: 'assistant',
@@ -503,157 +604,238 @@ function flushStreamRender(holder) {
   scrollThreadToBottom(false);
 }
 
-function appendStreamDelta(reqEpoch, reqTurn, delta) {
-  if (
-    !activeStream ||
-    activeStream.epoch !== reqEpoch ||
-    activeStream.turnSeq !== reqTurn ||
-    typeof delta !== 'string' ||
-    delta.length === 0
-  ) {
-    return;
-  }
-  activeStream.text += delta;
-  setReactiveState('streaming', '正在回复…');
-  if (!activeStream.rafId) {
-    const holder = activeStream;
-    holder.rafId = window.requestAnimationFrame(() => flushStreamRender(holder));
-  }
-}
-
-function clearActiveStream() {
-  if (!activeStream) return;
-  if (activeStream.rafId) {
-    window.cancelAnimationFrame(activeStream.rafId);
-    activeStream.rafId = 0;
-  }
-  if (activeStream.row && activeStream.row.parentNode) {
-    activeStream.row.parentNode.removeChild(activeStream.row);
-  }
-  activeStream.row = null;
-  activeStream.bubble = null;
-  activeStream.text = '';
-}
-
-function clearActiveErrorCard() {
-  if (activeErrorCard && activeErrorCard.parentNode) {
-    activeErrorCard.parentNode.removeChild(activeErrorCard);
-  }
-  activeErrorCard = null;
-}
-
-function handleToolEvent(boundEpoch, ev) {
-  if (
-    boundEpoch !== chatEpoch ||
-    !activeToolView ||
-    activeToolView.epoch !== boundEpoch ||
-    activeToolView.turnSeq !== activeTurnSeq
-  ) {
-    return;
-  }
-  activeToolView.card.recordEvent(ev);
+function handleToolViewEvent(ev) {
+  const toolEv = ev && ev.ev;
+  if (!toolEv || !activeToolView || activeToolView.turnId !== ev.turnId) return;
+  activeToolView.card.recordEvent(toolEv);
   if (!activeToolView.mounted && activeToolView.card.hasEntries()) {
     activeToolView.mounted = true;
     chatThread.append(activeToolView.card.element);
   }
-  if (ev && ev.phase === 'start') {
-    if (ev.name === 'linux_shell') {
+  if (toolEv.phase === 'start') {
+    if (toolEv.name === 'linux_shell') {
       setReactiveState('approval', '等待原生确认或执行 Linux 命令…');
+    } else if (toolEv.name === 'execute_python') {
+      setReactiveState('approval', '等待原生确认或执行 Python 脚本…');
     } else {
-      setReactiveState('running', `正在调用 ${getFriendlyToolName(ev.name)}…`);
+      setReactiveState('running', `正在调用 ${getFriendlyToolName(toolEv.name)}…`);
     }
-  } else if (ev && ev.phase === 'end') {
+  } else if (toolEv.phase === 'end') {
     setReactiveState('thinking', '正在整理回复…');
   }
   scrollThreadToBottom(false);
 }
 
-/**
- * Constructs a fresh agent hydrated strictly from completed visible plain pairs.
- */
-function rebuildAgentForSession(session) {
-  agentEpoch += 1;
-  const boundEpoch = chatEpoch;
-  const pairs = session ? extractCompletedPairs(session.messages) : [];
-  const useModel = modelState.ready && isModelBridgeAvailable();
+function handleTurnStart(ev) {
+  activeTurnId = ev.turnId;
+  activeTurnTicket = null;
+  clearActiveErrorCard();
+  const emptyEl = chatThread.querySelector('#emptyState');
+  if (emptyEl) emptyEl.remove();
 
-  const opts = {
-    run,
-    linux,
-    history: pairs,
-    onTool: (ev) => handleToolEvent(boundEpoch, ev),
-  };
-  if (useModel) {
-    opts.model = createNativeModelAdapter(boundEpoch);
+  const reqVisEpoch = visibilityEpoch;
+  let portraitTicket = null;
+  if (!document.hidden) {
+    try {
+      const dlg = findPortraitDialog();
+      portraitTicket = dlg ? dlg.begin() : null;
+    } catch (_) {
+      portraitTicket = null;
+    }
   }
+  activePortraitTicket = portraitTicket;
+  activeTurnTicket = { turnId: ev.turnId, ticket: portraitTicket, visibilityEpoch: reqVisEpoch };
 
-  agent = createAgent(opts);
-  agent.__mode = useModel ? 'model' : 'offline';
-  agent.__epoch = boundEpoch;
-}
-
-// ==================== History Persistence & Session Management ====================
-function updateHistoryDrawerMeta() {
-  const savedCount = sessions.filter((s) => s.messages.length > 0).length;
-  if (historyLoadFailed) {
-    historyMeta.textContent = '历史读取失败 · 当前仅内存会话';
-  } else if (!historyReady) {
-    historyMeta.textContent = '正在读取本地记录…';
-  } else if (!isHostAvailable()) {
-    historyMeta.textContent = `共 ${savedCount} 段对话 · 内存模式`;
-  } else {
-    historyMeta.textContent = `共 ${savedCount} 段对话 · 本地保存`;
+  let stateName = 'thinking';
+  let stateText = ev.modelReady ? '正在思考…' : '正在处理…';
+  if (ev.localKind === 'linux') {
+    stateName = 'approval';
+    stateText = '等待原生确认或执行 Linux 命令…';
+  } else if (ev.localKind === 'python') {
+    stateName = 'approval';
+    stateText = '等待原生确认或执行 Python 脚本…';
+  } else if (ev.localKind === 'files') {
+    stateName = 'running';
+    stateText = '正在读取工作区文件…';
   }
-}
+  setReactiveState(stateName, stateText);
 
-function refreshHistoryDrawer() {
-  updateHistoryDrawerMeta();
-  renderHistoryList(historyList, {
-    sessions,
-    activeId: activeSessionId,
-    onSelect: (sessionId) => {
-      closeHistoryDrawer();
-      switchToSession(sessionId);
-    },
-    onRequestDelete: (sess) => {
-      openConfirmModal({
-        title: '删除这段对话？',
-        desc: `确定删除「${sess.title || '新对话'}」吗？删除后无法恢复。`,
-        okLabel: '确认删除',
-        onConfirm: () => deleteSessionById(sess.id),
-      });
-    },
+  const sess = getActiveSession();
+  const optimisticIndex = sess ? sess.messages.length : 0;
+  const { article: optimistic } = buildMessageNode({
+    role: 'user',
+    text: ev.trimmed,
+    index: optimisticIndex,
+    fileName: ev.fileSnapshot ? ev.fileSnapshot.name : null,
+    streaming: true,
+    byteCounter: utf8ByteLength,
+    onCopy: handleCopyText,
   });
+  optimisticRow = optimistic;
+  chatThread.append(optimistic);
+  stickToBottom = true;
+  scrollThreadToBottom(true);
+
+  activeStream = { turnId: ev.turnId, row: null, bubble: null, text: '', rafId: 0 };
+
+  const toolCard = createToolActivityCard();
+  activeToolView = { turnId: ev.turnId, card: toolCard, mounted: false };
+  turnToolTimeline = { turnId: ev.turnId };
 }
 
-async function persistHistory() {
-  // Never overwrite existing storage before initial load completes or after a load failure.
-  if (!historyReady || historyLoadFailed) {
+function handleTurnEnd(ev) {
+  if (ev.turnId !== activeTurnId) return;
+  const toolTracker = activeToolView;
+  const toolSnapshot =
+    toolTracker && toolTracker.card.hasEntries() ? toolTracker.card.snapshot() : null;
+
+  if (ev.succeeded) {
+    if (activeStream && activeStream.turnId === ev.turnId) {
+      clearStreamDom();
+      activeStream = null;
+    }
+    if (optimisticRow && optimisticRow.parentNode) {
+      optimisticRow.parentNode.removeChild(optimisticRow);
+    }
+    optimisticRow = null;
+    if (toolTracker && toolTracker.card.element.parentNode) {
+      toolTracker.card.element.parentNode.removeChild(toolTracker.card.element);
+    }
+    activeToolView = null;
+    turnToolTimeline = null;
+
+    if (ev.droppedCount > 0) {
+      sessionUiMeta.delete(ev.sessionId);
+    } else {
+      const metaMap = ensureSessionMetaMap(ev.sessionId);
+      if (ev.fileSnapshot) {
+        metaMap.set(ev.userIdx, { fileName: ev.fileSnapshot.name });
+      }
+      if (ev.result.artifact || toolSnapshot) {
+        metaMap.set(ev.assistantIdx, {
+          artifact: ev.result.artifact || null,
+          toolEntries: toolSnapshot,
+        });
+      }
+    }
+    if (Array.isArray(ev.removedIds)) {
+      for (const id of ev.removedIds) sessionUiMeta.delete(id);
+    }
+
+    chatInput.value = '';
+    autoResizeComposer();
+    setReactiveState('idle');
+    renderActiveSessionThread();
+    refreshHistoryDrawer();
+
+    const reaction = ev.result && ev.result.reaction;
+    const reactionValid = reaction === 'wink' || reaction === 'smile' || reaction === 'surprise';
+    const ticketInfo = activeTurnTicket && activeTurnTicket.turnId === ev.turnId ? activeTurnTicket : null;
+    if (
+      reactionValid &&
+      ticketInfo &&
+      ticketInfo.ticket &&
+      activePortraitTicket === ticketInfo.ticket &&
+      ticketInfo.visibilityEpoch === visibilityEpoch &&
+      !document.hidden
+    ) {
+      activePortraitTicket = null;
+      try {
+        const dlg = findPortraitDialog();
+        if (dlg) dlg.play(ticketInfo.ticket, reaction);
+      } catch (_) {
+        // Ignore portrait playback error
+      }
+    } else if (ticketInfo && activePortraitTicket === ticketInfo.ticket) {
+      activePortraitTicket = null;
+    }
+    activeTurnTicket = null;
+    scrollThreadToBottom(true);
     return;
   }
-  const payload = buildPersistableStore(sessions, activeSessionId);
-  try {
-    await saveHistory(payload);
-  } catch (err) {
-    const msg = err && err.message ? err.message : '保存对话历史失败。';
-    showNotice(msg, 'warn', 4500);
+
+  // Failure / cancellation path
+  if (activeStream && activeStream.turnId === ev.turnId) {
+    clearStreamDom();
+    activeStream = null;
   }
+  if (optimisticRow && optimisticRow.parentNode) {
+    optimisticRow.parentNode.removeChild(optimisticRow);
+  }
+  optimisticRow = null;
+  if (toolTracker && toolTracker.card.element.parentNode) {
+    toolTracker.card.element.parentNode.removeChild(toolTracker.card.element);
+  }
+  activeToolView = null;
+  turnToolTimeline = null;
+  if (activeTurnTicket && activePortraitTicket === activeTurnTicket.ticket) {
+    activePortraitTicket = null;
+  }
+  activeTurnTicket = null;
+
+  const sess = getActiveSession();
+  if (sess && sess.messages.length === 0 && !chatThread.querySelector('#emptyState')) {
+    chatThread.append(createEmptyStateNode());
+  }
+
+  const mentionsRuntime = /Miuin Runtime|Runtime/i.test(ev.message || '');
+  if (mentionsRuntime) {
+    refreshRuntimeStatus();
+    toolsController.refreshPolicy();
+  }
+
+  chatInput.value = ev.trimmed;
+  autoResizeComposer();
+  setReactiveState(ev.cancelled ? 'idle' : 'error');
+
+  const errNode = buildErrorCard({
+    message: ev.message,
+    isCancelled: ev.cancelled,
+    isLinux: ev.isLocal,
+    mentionsRuntime,
+    onRetry: () => {
+      clearActiveErrorCard();
+      setReactiveState('idle');
+      if (ev.isLocal) {
+        // Never auto-replay explicit local commands: fill composer for explicit manual send
+        chatInput.value = ev.trimmed;
+        autoResizeComposer();
+        chatInput.focus();
+      } else {
+        submitChatMessage(ev.trimmed);
+      }
+    },
+    onOpenRuntime: () => {
+      openToolsSheet('general');
+    },
+    onDismiss: () => {
+      clearActiveErrorCard();
+      setReactiveState('idle');
+    },
+  });
+  activeErrorCard = errNode;
+  chatThread.append(errNode);
+  scrollThreadToBottom(true);
 }
 
-function abortInFlightChatIfNeeded() {
-  chatEpoch += 1;
-  turnSeq += 1;
-  activeTurnSeq = turnSeq;
-  if (chatBusy) {
-    clearActiveStream();
-    activeToolView = null;
-    setChatBusy(false);
-    setReactiveState('idle');
-    safeClearPortrait();
-    cancel().catch(() => {});
-  } else {
-    safeClearPortrait();
+function handleAborted(ev) {
+  clearStreamDom();
+  activeStream = null;
+  if (optimisticRow && optimisticRow.parentNode) {
+    optimisticRow.parentNode.removeChild(optimisticRow);
   }
+  optimisticRow = null;
+  if (activeToolView && activeToolView.card.element.parentNode) {
+    activeToolView.card.element.parentNode.removeChild(activeToolView.card.element);
+  }
+  activeToolView = null;
+  turnToolTimeline = null;
+  activeTurnTicket = null;
+  if (ev && ev.wasBusy) {
+    setChatBusy(false);
+  }
+  setReactiveState('idle');
+  safeClearPortrait();
 }
 
 function renderActiveSessionThread() {
@@ -690,190 +872,145 @@ function renderActiveSessionThread() {
   scrollThreadToBottom(true);
 }
 
-function startNewChat({ silent = false, skipPersist = false } = {}) {
-  abortInFlightChatIfNeeded();
+function updateHistoryDrawerMeta() {
+  const state = chatController.getState();
+  const savedCount = state.sessions.filter((s) => s.messages.length > 0).length;
+  if (state.historyLoadFailed) {
+    historyMeta.textContent = '历史读取失败 · 当前仅内存会话';
+  } else if (!state.historyReady) {
+    historyMeta.textContent = '正在读取本地记录…';
+  } else if (!isHostAvailable()) {
+    historyMeta.textContent = `共 ${savedCount} 段对话 · 内存模式`;
+  } else {
+    historyMeta.textContent = `共 ${savedCount} 段对话 · 本地保存`;
+  }
+}
 
-  // Reuse existing empty draft if we're already on one
-  const current = getActiveSession();
-  if (current && current.messages.length === 0) {
-    rebuildAgentForSession(current);
-    renderActiveSessionThread();
-    if (!silent) {
-      chatInput.focus();
+function refreshHistoryDrawer() {
+  updateHistoryDrawerMeta();
+  const state = chatController.getState();
+  renderHistoryList(historyList, {
+    sessions: state.sessions,
+    activeId: state.activeSessionId,
+    onSelect: (sessionId) => {
+      closeHistoryDrawer();
+      switchToSession(sessionId);
+    },
+    onRequestDelete: (sess) => {
+      openConfirmModal({
+        title: '删除这段对话？',
+        desc: `确定删除「${sess.title || '新对话'}」吗？删除后无法恢复。`,
+        okLabel: '确认删除',
+        onConfirm: () => deleteSessionById(sess.id),
+      });
+    },
+  });
+}
+
+function handleChatEvent(ev) {
+  if (!ev || typeof ev !== 'object') return;
+  switch (ev.type) {
+    case 'notice':
+      showNotice(ev.text, ev.tone || '', typeof ev.autoHideMs === 'number' ? ev.autoHideMs : 4200);
+      break;
+    case 'busy':
+      setChatBusy(ev.busy, ev.kind || '');
+      break;
+    case 'turn-start':
+      handleTurnStart(ev);
+      break;
+    case 'stream': {
+      if (!activeStream || activeStream.turnId !== ev.turnId) break;
+      if (typeof ev.text !== 'string') break;
+      activeStream.text = ev.text;
+      setReactiveState('streaming', '正在回复…');
+      if (!activeStream.rafId) {
+        const holder = activeStream;
+        holder.rafId = window.requestAnimationFrame(() => flushStreamRender(holder));
+      }
+      break;
     }
-    return current;
+    case 'stream-clear':
+      if (activeStream && activeStream.turnId === ev.turnId) {
+        clearStreamDom();
+      }
+      break;
+    case 'tool':
+      handleToolViewEvent(ev);
+      break;
+    case 'turn-end':
+      handleTurnEnd(ev);
+      break;
+    case 'aborted':
+      handleAborted(ev);
+      break;
+    case 'session':
+      handleSessionEvent(ev);
+      break;
+    case 'history':
+      refreshHistoryDrawer();
+      break;
+    default:
+      break;
+  }
+}
+
+function handleSessionEvent(ev) {
+  activeSessionId = chatController.getActiveSessionId();
+
+  if (ev && ev.reason === 'fork') {
+    const srcMeta = sessionUiMeta.get(ev.sourceId);
+    if (srcMeta && ev.prefixLength > 0) {
+      const dstMeta = ensureSessionMetaMap(ev.sessionId);
+      for (let i = 0; i < ev.prefixLength; i += 1) {
+        if (srcMeta.has(i)) dstMeta.set(i, { ...srcMeta.get(i) });
+      }
+    }
+  }
+  if (ev && Array.isArray(ev.removedIds)) {
+    for (const id of ev.removedIds) sessionUiMeta.delete(id);
+  }
+  if (ev && ev.reason === 'delete-switch' && ev.removedId) {
+    sessionUiMeta.delete(ev.removedId);
+  }
+  if (ev && ev.reason === 'delete' && ev.removedId) {
+    sessionUiMeta.delete(ev.removedId);
   }
 
-  const draft = {
-    id: createSessionId(),
-    title: '新对话',
-    updatedAt: Date.now(),
-    messages: [],
-  };
-  sessions.unshift(draft);
-  activeSessionId = draft.id;
-
-  rebuildAgentForSession(draft);
+  toolsController.setActiveSession(activeSessionId);
+  renderTaskProgress(taskEls, toolsController.getTodos(activeSessionId));
   renderActiveSessionThread();
   refreshHistoryDrawer();
-  if (!skipPersist) {
-    persistHistory();
+
+  if (activeSessionId) {
+    toolsController.ensureSession(activeSessionId);
   }
-  if (!silent) {
+  if (ev && ev.reason === 'new' && !ev.silent) {
     chatInput.focus();
   }
-  return draft;
+  if (ev && ev.reason === 'switch') {
+    stickToBottom = true;
+  }
+}
+
+function startNewChat(opts = {}) {
+  return chatController.startNewChat(opts);
 }
 
 function switchToSession(sessionId) {
-  if (sessionId === activeSessionId) return;
-  const target = sessions.find((s) => s.id === sessionId);
-  if (!target) return;
-
-  abortInFlightChatIfNeeded();
-
-  // Remove stale empty draft sessions when switching away
-  sessions = sessions.filter((s) => s.id === target.id || s.messages.length > 0);
-  activeSessionId = target.id;
-
-  rebuildAgentForSession(target);
-  renderActiveSessionThread();
-  refreshHistoryDrawer();
-  persistHistory();
+  return chatController.switchToSession(sessionId);
 }
 
 function deleteSessionById(sessionId) {
-  const idx = sessions.findIndex((s) => s.id === sessionId);
-  if (idx === -1) return;
-
-  const deletingActive = sessionId === activeSessionId;
-  if (deletingActive) {
-    abortInFlightChatIfNeeded();
-  }
-
-  sessions.splice(idx, 1);
-  sessionUiMeta.delete(sessionId);
-
-  if (deletingActive) {
-    const nextSaved = sessions.find((s) => s.messages.length > 0);
-    if (nextSaved) {
-      activeSessionId = nextSaved.id;
-      rebuildAgentForSession(nextSaved);
-      renderActiveSessionThread();
-    } else {
-      activeSessionId = '';
-      startNewChat({ silent: true });
-    }
-  }
-
-  refreshHistoryDrawer();
-  persistHistory();
-}
-
-function forkSessionAtPrefix(sourceSession, prefixLength, branchHintText) {
-  abortInFlightChatIfNeeded();
-
-  const prefixMessages = sourceSession.messages
-    .slice(0, Math.max(0, prefixLength))
-    .map((m) => ({ role: m.role, text: m.text }));
-
-  const forked = {
-    id: createSessionId(),
-    title: deriveBranchTitle(sourceSession.title, branchHintText),
-    updatedAt: Date.now(),
-    messages: prefixMessages,
-  };
-
-  // Copy non-persistent UI metadata for the preserved prefix indices only
-  const srcMeta = sessionUiMeta.get(sourceSession.id);
-  if (srcMeta && prefixMessages.length > 0) {
-    const dstMeta = ensureSessionMetaMap(forked.id);
-    for (let i = 0; i < prefixMessages.length; i += 1) {
-      if (srcMeta.has(i)) {
-        dstMeta.set(i, { ...srcMeta.get(i) });
-      }
-    }
-  }
-
-  // Prune empty drafts, keep original session intact, insert fork at top
-  sessions = sessions.filter((s) => s.messages.length > 0);
-  sessions.unshift(forked);
-  if (sessions.length > HISTORY_LIMITS.MAX_SESSIONS) {
-    const removed = sessions.splice(HISTORY_LIMITS.MAX_SESSIONS);
-    for (const r of removed) {
-      sessionUiMeta.delete(r.id);
-    }
-  }
-
-  activeSessionId = forked.id;
-  rebuildAgentForSession(forked);
-  renderActiveSessionThread();
-  refreshHistoryDrawer();
-  if (forked.messages.length > 0) {
-    persistHistory();
-  }
-  return forked;
-}
-
-async function initHistory() {
-  historyLoadPromise = (async () => {
-    try {
-      const raw = await loadHistory();
-      const store = normalizeLoadedStore(raw);
-      historyReady = true;
-      historyLoadFailed = false;
-
-      // Preserve any messages the user may have already sent while history was loading
-      const inFlightNonEmpty = sessions.filter((s) => s.messages.length > 0);
-      if (inFlightNonEmpty.length > 0) {
-        const merged = [...inFlightNonEmpty];
-        const existingIds = new Set(merged.map((s) => s.id));
-        for (const s of store.sessions) {
-          if (!existingIds.has(s.id)) merged.push(s);
-        }
-        merged.sort((a, b) => b.updatedAt - a.updatedAt);
-        sessions = merged.slice(0, HISTORY_LIMITS.MAX_SESSIONS);
-        refreshHistoryDrawer();
-        persistHistory();
-        return;
-      }
-
-      sessions = store.sessions;
-      if (store.activeId && sessions.some((s) => s.id === store.activeId)) {
-        activeSessionId = store.activeId;
-        const active = getActiveSession();
-        rebuildAgentForSession(active);
-        renderActiveSessionThread();
-      } else {
-        activeSessionId = '';
-        startNewChat({ silent: true, skipPersist: true });
-      }
-      refreshHistoryDrawer();
-    } catch (_) {
-      // Load failure MUST NOT overwrite existing persisted history.
-      historyReady = false;
-      historyLoadFailed = true;
-      showNotice('本地对话历史读取失败，当前使用临时会话，不会覆盖已有记录。', 'warn', 6000);
-      refreshHistoryDrawer();
-    }
-  })();
-  return historyLoadPromise;
+  return chatController.deleteSessionById(sessionId);
 }
 
 // ==================== Chat Submission & Branching ====================
-function setChatBusy(busy, isLinux = false) {
-  chatBusy = busy;
-  chatBusyIsLinux = busy && isLinux;
-  chatInput.readOnly = busy;
-  sendBtn.hidden = busy;
-  sendBtn.disabled = busy;
-  stopBtn.hidden = !busy;
-  stopBtn.setAttribute('aria-label', chatBusyIsLinux ? '停止 Linux 命令' : '停止生成');
-}
-
 async function submitChatMessage(explicitText) {
-  if (chatBusy) {
-    showNotice(chatBusyIsLinux ? 'Linux 命令仍在执行中，可点击「停止」。' : '正在回复中，请稍候或点击「停止」。', '', 2600);
+  const state = chatController.getState();
+  if (state.busy) {
+    const isLocalBusy = typeof state.busyKind === 'string' && state.busyKind.startsWith('local-');
+    showNotice(isLocalBusy ? '本地命令仍在执行中，可点击「停止」。' : '正在回复中，请稍候或点击「停止」。', '', 2600);
     return;
   }
 
@@ -893,246 +1030,15 @@ async function submitChatMessage(explicitText) {
   if (!sess) {
     sess = startNewChat({ silent: true });
   }
-  if (!agent) {
-    rebuildAgentForSession(sess);
-  }
 
-  clearActiveErrorCard();
-  const emptyEl = chatThread.querySelector('#emptyState');
-  if (emptyEl) emptyEl.remove();
-
-  const reqEpoch = chatEpoch;
-  turnSeq += 1;
-  activeTurnSeq = turnSeq;
-  const reqTurn = activeTurnSeq;
-  const reqSessionId = sess.id;
-  const reqVisEpoch = visibilityEpoch;
-  const isLinuxReq = isLinuxLikeCommand(trimmed);
-  const fileSnapshot = !isLinuxReq && currentFile
-    ? { name: currentFile.name, text: currentFile.text }
-    : null;
-
-  let portraitTicket = null;
-  if (!document.hidden) {
-    try {
-      const dlg = getPortraitDialog();
-      portraitTicket = dlg ? dlg.begin() : null;
-    } catch (_) {
-      portraitTicket = null;
-    }
-  }
-  activePortraitTicket = portraitTicket;
-
-  setChatBusy(true, isLinuxReq);
-  setReactiveState(
-    isLinuxReq ? 'approval' : 'thinking',
-    isLinuxReq
-      ? '等待原生确认或执行 Linux 命令…'
-      : modelState.ready
-        ? '正在思考…'
-        : '正在处理…'
-  );
-
-  // Optimistic user bubble
-  const optimisticIndex = sess.messages.length;
-  const { article: optimisticRow } = buildMessageNode({
-    role: 'user',
-    text: trimmed,
-    index: optimisticIndex,
-    fileName: fileSnapshot ? fileSnapshot.name : null,
-    streaming: true,
-    byteCounter: utf8ByteLength,
-    onCopy: handleCopyText,
-  });
-  chatThread.append(optimisticRow);
-  stickToBottom = true;
-  scrollThreadToBottom(true);
-
-  const streamHolder = { epoch: reqEpoch, turnSeq: reqTurn, row: null, bubble: null, text: '', rafId: 0 };
-  activeStream = streamHolder;
-
-  const toolCard = createToolActivityCard();
-  const toolTracker = { epoch: reqEpoch, turnSeq: reqTurn, card: toolCard, mounted: false };
-  activeToolView = toolTracker;
-
-  let succeeded = false;
-  let failureMessage = '';
-  let failureCancelled = false;
-
+  const fileSnapshot = currentFile ? { name: currentFile.name, text: currentFile.text } : null;
   try {
-    const result = await agent.send(trimmed, fileSnapshot);
-    if (reqEpoch !== chatEpoch || reqTurn !== activeTurnSeq || activeSessionId !== reqSessionId) {
-      return; // Session switched, forked, or cleared while in flight; drop stale response.
-    }
-
-    if (!result || typeof result !== 'object') {
-      failureMessage = '收到无效回复，原文已保留，请手动重试。';
-      return;
-    }
-
-    if (result.status === 'ok') {
-      succeeded = true;
-      if (activeStream === streamHolder) {
-        clearActiveStream();
-      }
-      if (toolTracker.mounted && toolCard.element.parentNode) {
-        toolCard.element.parentNode.removeChild(toolCard.element);
-      }
-
-      const replyText = typeof result.text === 'string' ? result.text : '';
-      const toolSnapshot = toolCard.hasEntries() ? toolCard.snapshot() : null;
-
-      // Remove optimistic row and commit plain messages to session
-      optimisticRow.remove();
-
-      const wasEmpty = sess.messages.length === 0;
-      const userIdx = sess.messages.length;
-      sess.messages.push({ role: 'user', text: trimmed });
-      const assistantIdx = sess.messages.length;
-      sess.messages.push({ role: 'assistant', text: replyText });
-
-      // Enforce 100-message cap per session cleanly
-      if (sess.messages.length > HISTORY_LIMITS.MAX_MESSAGES_PER_SESSION) {
-        const dropCount = sess.messages.length - HISTORY_LIMITS.MAX_MESSAGES_PER_SESSION;
-        sess.messages.splice(0, dropCount);
-        sessionUiMeta.delete(sess.id);
-      } else {
-        const metaMap = ensureSessionMetaMap(sess.id);
-        if (fileSnapshot) {
-          metaMap.set(userIdx, { fileName: fileSnapshot.name });
-        }
-        if (result.artifact || toolSnapshot) {
-          metaMap.set(assistantIdx, {
-            artifact: result.artifact || null,
-            toolEntries: toolSnapshot,
-          });
-        }
-      }
-
-      if (wasEmpty || !sess.title || sess.title === '新对话') {
-        sess.title = deriveSessionTitle(trimmed, '新对话');
-      }
-      sess.updatedAt = Date.now();
-
-      // Re-order sessions chronologically and cap to 30
-      sessions.sort((a, b) => b.updatedAt - a.updatedAt);
-      if (sessions.length > HISTORY_LIMITS.MAX_SESSIONS) {
-        const removed = sessions.splice(HISTORY_LIMITS.MAX_SESSIONS);
-        for (const r of removed) {
-          sessionUiMeta.delete(r.id);
-        }
-      }
-
-      chatInput.value = '';
-      autoResizeComposer();
-      setReactiveState('idle');
-
-      renderActiveSessionThread();
-      refreshHistoryDrawer();
-      persistHistory();
-
-      // Subtle portrait reaction playback with strict epoch & foreground guard
-      const reaction = result.reaction;
-      const reactionValid = reaction === 'wink' || reaction === 'smile' || reaction === 'surprise';
-      if (
-        reactionValid &&
-        portraitTicket &&
-        activePortraitTicket === portraitTicket &&
-        reqVisEpoch === visibilityEpoch &&
-        reqEpoch === chatEpoch &&
-        !document.hidden
-      ) {
-        activePortraitTicket = null;
-        try {
-          const dlg = getPortraitDialog();
-          if (dlg) dlg.play(portraitTicket, reaction);
-        } catch (_) {
-          // Ignore portrait playback error
-        }
-      } else if (activePortraitTicket === portraitTicket) {
-        activePortraitTicket = null;
-      }
-      return;
-    }
-
-    // Specific sanitized error message preserved verbatim
-    failureMessage =
-      typeof result.text === 'string' && result.text.trim().length > 0
-        ? result.text.trim()
-        : '本次请求未完成，原文已保留，请手动重试。';
-    failureCancelled = /已取消|已停止/.test(failureMessage);
+    await chatController.submit(trimmed, fileSnapshot);
   } catch (err) {
-    if (reqEpoch !== chatEpoch || reqTurn !== activeTurnSeq || activeSessionId !== reqSessionId) {
-      return;
-    }
-    failureMessage =
-      err && typeof err.message === 'string' && err.message.trim().length > 0
-        ? err.message.trim()
-        : '执行过程发生错误，原文已保留，请手动重试。';
-    failureCancelled = Boolean(err && err.cancelled);
-  } finally {
-    if (reqEpoch === chatEpoch && reqTurn === activeTurnSeq && activeSessionId === reqSessionId) {
-      if (activeStream === streamHolder) {
-        clearActiveStream();
-        activeStream = null;
-      }
-      if (activeToolView === toolTracker) {
-        activeToolView = null;
-      }
-      setChatBusy(false);
-
-      if (!succeeded) {
-        optimisticRow.remove();
-        if (toolTracker.mounted && toolCard.element.parentNode) {
-          toolCard.element.parentNode.removeChild(toolCard.element);
-        }
-        if (activePortraitTicket === portraitTicket) {
-          activePortraitTicket = null;
-        }
-        if (sess.messages.length === 0 && !chatThread.querySelector('#emptyState')) {
-          chatThread.append(createEmptyStateNode());
-        }
-
-        const mentionsRuntime = /Miuin Runtime|Runtime/i.test(failureMessage);
-        if (mentionsRuntime) {
-          refreshRuntimeStatus();
-        }
-
-        // Preserve user's original prompt in composer and show specific error card with manual retry
-        chatInput.value = trimmed;
-        autoResizeComposer();
-        setReactiveState(failureCancelled ? 'idle' : 'error');
-
-        const errNode = buildErrorCard({
-          message: failureMessage,
-          isCancelled: failureCancelled,
-          isLinux: isLinuxReq,
-          mentionsRuntime,
-          onRetry: () => {
-            clearActiveErrorCard();
-            setReactiveState('idle');
-            if (isLinuxReq) {
-              // Never auto-replay shell commands: fill composer for explicit manual send
-              chatInput.value = trimmed;
-              autoResizeComposer();
-              chatInput.focus();
-            } else {
-              submitChatMessage(trimmed);
-            }
-          },
-          onOpenRuntime: () => {
-            openToolsSheet('general');
-          },
-          onDismiss: () => {
-            clearActiveErrorCard();
-            setReactiveState('idle');
-          },
-        });
-        activeErrorCard = errNode;
-        chatThread.append(errNode);
-        scrollThreadToBottom(true);
-      }
-    }
+    const msg = err && typeof err.message === 'string' && err.message.trim().length > 0
+      ? err.message.trim()
+      : '执行过程发生错误，原文已保留，请手动重试。';
+    showNotice(msg, 'error', 4200);
   }
 }
 
@@ -1151,10 +1057,10 @@ function openEditModal(msgIndex) {
 }
 
 function updateEditModalLabels(text) {
-  const isLinux = isLinuxLikeCommand(text);
-  if (isLinux) {
+  const isLocal = getLocalCommandKind(text) !== null;
+  if (isLocal) {
     editBranchNote.textContent =
-      '原对话将完整保留；Linux 命令不会自动重放，确认后将创建分支并填入输入框供手动发送并确认。';
+      '原对话将完整保留；本地显式命令不会自动重放，确认后将创建分支并填入输入框供手动发送并确认。';
     editConfirmBtn.textContent = '分支并填入';
   } else {
     editBranchNote.textContent =
@@ -1182,13 +1088,13 @@ function confirmEditBranch() {
   }
 
   closeEditModal();
-  forkSessionAtPrefix(sess, idx, newText);
+  chatController.forkSessionAtPrefix(sess, idx, newText);
 
-  if (isLinuxLikeCommand(newText)) {
+  if (getLocalCommandKind(newText) !== null) {
     chatInput.value = newText;
     autoResizeComposer();
     chatInput.focus();
-    showNotice('已创建分支并保留原对话。Linux 命令不会自动重放，请手动点击发送。', 'ok', 5000);
+    showNotice('已创建分支并保留原对话。本地命令不会自动重放，请手动点击发送。', 'ok', 5000);
   } else {
     submitChatMessage(newText);
   }
@@ -1202,21 +1108,21 @@ function handleRegenerate(assistantIndex) {
   if (!userMsg || userMsg.role !== 'user') return;
 
   const userText = userMsg.text;
-  forkSessionAtPrefix(sess, userIndex, userText);
+  chatController.forkSessionAtPrefix(sess, userIndex, userText);
 
-  if (isLinuxLikeCommand(userText)) {
-    // Explicit rule: NEVER automatically replay shell commands on regenerate.
+  if (getLocalCommandKind(userText) !== null) {
+    // Explicit rule: NEVER automatically replay local shell/python/file commands.
     chatInput.value = userText;
     autoResizeComposer();
     chatInput.focus();
-    showNotice('已创建分支并保留原对话。Linux 命令不会自动重放，原命令已填入输入框，如需重跑请手动发送并确认。', 'warn', 5500);
+    showNotice('已创建分支并保留原对话。本地命令不会自动重放，原命令已填入输入框，如需重跑请手动发送并确认。', 'warn', 5500);
     return;
   }
 
   submitChatMessage(userText);
 }
 
-// ==================== Model & Runtime Status ====================
+// ==================== Model, Runtime & Tool Policy Status ====================
 function updateModelUI() {
   const online = Boolean(modelState.ready && isModelBridgeAvailable());
   modelDot.classList.toggle('online', online);
@@ -1249,7 +1155,7 @@ function updateRuntimeUI() {
     runtimeStatusDesc.textContent =
       typeof st.message === 'string' && st.message.trim()
         ? st.message.trim()
-        : 'Miuin Runtime 已连接，可通过 /linux <单行命令> 使用 Linux 工具。';
+        : 'Miuin Runtime 已连接，可通过 /linux <单行命令>、/python 与 /files 使用本地工具。';
     runtimeOpenBtn.hidden = !st.installed;
   } else {
     runtimeStatePill.textContent = st.installed ? '需激活' : '未就绪';
@@ -1257,7 +1163,7 @@ function updateRuntimeUI() {
     runtimeStatusDesc.textContent =
       typeof st.message === 'string' && st.message.trim()
         ? st.message.trim()
-        : 'Linux 工具当前不可用。安装或激活可选的 Miuin Runtime 后点击「重新检测」。';
+        : 'Linux/Python/工作区工具当前不可用。安装或激活可选的 Miuin Runtime 后点击「重新检测」。';
     runtimeOpenBtn.hidden = !st.installed;
   }
 
@@ -1273,9 +1179,6 @@ function updateRuntimeUI() {
 }
 
 async function refreshModelStatus() {
-  const prevTargetKey = activeModelTargetKey;
-  const prevModelName = modelState.model;
-
   if (isHostAvailable()) {
     try {
       const st = await modelStatus();
@@ -1290,37 +1193,8 @@ async function refreshModelStatus() {
       // Preserve last known state on transient query failure
     }
   }
-
-  const nextTargetKey = getModelTargetKey(modelState);
-  const hostChanged = hasInitializedModelStatus && nextTargetKey !== prevTargetKey;
-  const modelChangedSameHost = hasInitializedModelStatus && !hostChanged && modelState.model !== prevModelName;
-  hasInitializedModelStatus = true;
-  activeModelTargetKey = nextTargetKey;
-
   updateModelUI();
-
-  const active = getActiveSession();
-  if (hostChanged && (chatBusy || (active && active.messages.length > 0))) {
-    // Safety invariant: Model config host change NEVER silently sends prior context to a different host.
-    startNewChat({ silent: true });
-    const targetDesc = modelState.ready
-      ? modelState.host || modelState.model || '新模型服务'
-      : '离线模式';
-    showNotice(
-      `模型服务已切换为 ${targetDesc}，已自动开启空白新对话，避免将先前内容发送到新服务商；原对话已保存在历史记录中。`,
-      'warn',
-      6500
-    );
-    return;
-  }
-
-  const desiredMode = modelState.ready && isModelBridgeAvailable() ? 'model' : 'offline';
-  if (!agent || hostChanged || modelChangedSameHost || agent.__mode !== desiredMode) {
-    if (chatBusy) {
-      abortInFlightChatIfNeeded();
-    }
-    rebuildAgentForSession(active);
-  }
+  chatController.applyModelStatus(modelState);
 }
 
 async function refreshRuntimeStatus() {
@@ -1346,6 +1220,42 @@ async function refreshRuntimeStatus() {
     };
   }
   updateRuntimeUI();
+}
+
+function handleToolsState(toolsState) {
+  renderToolsPolicy(policyEls, toolsState);
+  const activeId = chatController.getActiveSessionId();
+  renderTaskProgress(taskEls, toolsController.getTodos(activeId));
+  workspaceController.refreshAvailability();
+  if (!toolsSheet.hidden && activeToolsTab === 'workspace' && toolsState.policyLoaded) {
+    workspaceController.syncAvailability().catch(() => {});
+  }
+}
+
+async function handleManagePolicy() {
+  const res = await toolsController.managePolicy();
+  if (!res || !res.ok) {
+    showNotice((res && res.error) || '无法打开工具权限设置。', 'error', 4200);
+  }
+}
+
+async function handleRefreshPolicy() {
+  await toolsController.refreshPolicy();
+}
+
+function handleOpenRuntime() {
+  try {
+    openRuntime();
+  } catch (err) {
+    showNotice((err && err.message) || '无法打开 Miuin Runtime。', 'error', 4000);
+    refreshRuntimeStatus();
+  }
+}
+
+async function handleRetryTools() {
+  await refreshRuntimeStatus();
+  await toolsController.refreshPolicy();
+  await workspaceController.syncAvailability();
 }
 
 // ==================== File Attachment & Export ====================
@@ -1433,14 +1343,19 @@ function closeHistoryDrawer() {
 }
 
 function switchToolsTab(tabName) {
-  const isGeneral = tabName !== 'sandbox';
+  const valid = tabName === 'workspace' || tabName === 'sandbox' ? tabName : 'general';
+  activeToolsTab = valid;
   for (const btn of sheetTabBtns) {
-    const active = btn.dataset.sheetTab === (isGeneral ? 'general' : 'sandbox');
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-selected', String(active));
+    const isActive = btn.dataset.sheetTab === valid;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-selected', String(isActive));
   }
-  toolsPaneGeneral.hidden = !isGeneral;
-  toolsPaneSandbox.hidden = isGeneral;
+  toolsPaneGeneral.hidden = valid !== 'general';
+  toolsPaneWorkspace.hidden = valid !== 'workspace';
+  toolsPaneSandbox.hidden = valid !== 'sandbox';
+  if (valid === 'workspace') {
+    workspaceController.syncAvailability().catch(() => {});
+  }
 }
 
 function openToolsSheet(tabName = 'general') {
@@ -1448,6 +1363,7 @@ function openToolsSheet(tabName = 'general') {
   updateFileUI();
   updateModelUI();
   updateRuntimeUI();
+  renderToolsPolicy(policyEls, toolsController.getState());
   toolsSheet.hidden = false;
   toolsBtn.setAttribute('aria-expanded', 'true');
   closeToolsBtn.focus();
@@ -1494,6 +1410,29 @@ function closePreviewModal() {
   modalExportPayload = null;
   modalPreviewText = '';
 }
+
+// ==================== Workspace View ====================
+const workspaceView = createWorkspaceView({
+  controller: workspaceController,
+  elements: wsEls,
+  onRequestDelete: (path) => {
+    openConfirmModal({
+      title: '删除工作区文件？',
+      desc: `确定删除「${path}」吗？删除后无法恢复；原生层还会再次确认。`,
+      okLabel: '确认删除',
+      onConfirm: () => {
+        workspaceController.submitDelete(path).catch(() => {});
+      },
+    });
+  },
+  onOpenRuntime: handleOpenRuntime,
+  onManagePolicy: () => {
+    handleManagePolicy();
+  },
+  onRetryRuntime: () => {
+    handleRetryTools();
+  },
+});
 
 // ==================== ES5 Sandbox Controller (Secondary Tools Sheet) ====================
 function setSandboxStatus(text, tone = '') {
@@ -1621,6 +1560,9 @@ async function handleCancelSandbox() {
 }
 
 // ==================== Event Wiring ====================
+chatController.subscribe(handleChatEvent);
+toolsController.subscribe(handleToolsState);
+
 portraitFrame.addEventListener('load', adaptEmbeddedPortraitChrome);
 
 togglePortraitBtn.addEventListener('click', () => {
@@ -1650,6 +1592,12 @@ function handleOpenSettings() {
 settingsBtn.addEventListener('click', handleOpenSettings);
 toolsSettingsBtn.addEventListener('click', handleOpenSettings);
 
+modeIndicatorBtn.addEventListener('click', () => {
+  openToolsSheet('general');
+  if (policyCard && typeof policyCard.scrollIntoView === 'function') {
+    policyCard.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+  }
+});
 toolsBtn.addEventListener('click', () => openToolsSheet('general'));
 closeToolsBtn.addEventListener('click', closeToolsSheet);
 toolsSheet.addEventListener('click', (e) => {
@@ -1659,8 +1607,19 @@ for (const btn of sheetTabBtns) {
   btn.addEventListener('click', () => switchToolsTab(btn.dataset.sheetTab));
 }
 
+managePolicyBtn.addEventListener('click', () => {
+  handleManagePolicy();
+});
+refreshPolicyBtn.addEventListener('click', () => {
+  handleRefreshPolicy();
+});
+
 chatNoticeClose.addEventListener('click', () => showNotice(''));
 
+// Follow viewport changes while the IME and portrait finish resizing.
+if (typeof ResizeObserver === 'function') {
+  new ResizeObserver(() => scrollThreadToBottom(false)).observe(chatThread);
+}
 chatThread.addEventListener('scroll', () => {
   const distanceToBottom = chatThread.scrollHeight - chatThread.scrollTop - chatThread.clientHeight;
   stickToBottom = distanceToBottom < 48;
@@ -1696,19 +1655,16 @@ toolsSampleCsvBtn.addEventListener('click', () => {
   submitChatMessage('汇总示例 CSV');
 });
 
-runtimeOpenBtn.addEventListener('click', () => {
-  try {
-    openRuntime();
-  } catch (err) {
-    showNotice((err && err.message) || '无法打开 Miuin Runtime。', 'error', 4000);
-    refreshRuntimeStatus();
-  }
-});
+runtimeOpenBtn.addEventListener('click', handleOpenRuntime);
 
 runtimeRecheckBtn.addEventListener('click', async () => {
   runtimeRecheckBtn.disabled = true;
   runtimeStatusDesc.textContent = '正在重新检测 Miuin Runtime…';
   await refreshRuntimeStatus();
+  await toolsController.refreshPolicy();
+  if (!toolsSheet.hidden && activeToolsTab === 'workspace') {
+    await workspaceController.syncAvailability();
+  }
   runtimeRecheckBtn.disabled = false;
 });
 
@@ -1726,20 +1682,49 @@ chatInput.addEventListener('blur', () => {
   inputFocused = false;
   window.setTimeout(updateAdaptivePortrait, 120);
 });
+
+function insertComposerNewline() {
+  const start = typeof chatInput.selectionStart === 'number' ? chatInput.selectionStart : chatInput.value.length;
+  const end = typeof chatInput.selectionEnd === 'number' ? chatInput.selectionEnd : chatInput.value.length;
+  chatInput.value = `${chatInput.value.slice(0, start)}\n${chatInput.value.slice(end)}`;
+  const pos = start + 1;
+  try {
+    chatInput.setSelectionRange(pos, pos);
+  } catch (_) {
+    // Ignore selection errors in unusual WebView states.
+  }
+}
+
 chatInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
-    e.preventDefault();
-    if (!e.repeat) {
-      submitChatMessage();
+  if (e.key !== 'Enter') return;
+  if (e.isComposing || e.keyCode === 229) return;
+  const pythonMultiline = getLocalCommandKind(chatInput.value) === 'python';
+  if (pythonMultiline && !e.ctrlKey && !e.metaKey) {
+    if (!e.shiftKey) {
+      e.preventDefault();
+      insertComposerNewline();
+      autoResizeComposer();
     }
+    return;
+  }
+  if (e.shiftKey) return;
+  e.preventDefault();
+  if (!e.repeat) {
+    submitChatMessage();
   }
 });
 
 stopBtn.addEventListener('click', async () => {
   if (!chatBusy) return;
-  setReactiveState('thinking', chatBusyIsLinux ? '正在停止 Linux 命令…' : '正在停止…');
+  const stopText =
+    chatBusyKind === 'local-linux'
+      ? '正在停止 Linux 命令…'
+      : chatBusyKind === 'local-python'
+        ? '正在停止 Python 脚本…'
+        : '正在停止…';
+  setReactiveState('thinking', stopText);
   try {
-    await cancel();
+    await chatController.cancelActive();
   } catch (_) {
     // Ignore cancellation error
   }
@@ -1854,6 +1839,7 @@ document.addEventListener('visibilitychange', () => {
   } else {
     refreshRuntimeStatus();
     refreshModelStatus();
+    toolsController.refreshPolicy();
   }
 });
 window.addEventListener('pagehide', handleBackgroundHidden);
@@ -1861,12 +1847,15 @@ window.addEventListener('pagehide', handleBackgroundHidden);
 window.onMiuinHostResume = () => {
   refreshModelStatus();
   refreshRuntimeStatus();
+  toolsController.refreshPolicy();
 };
+
 window.onMiuinHostNotice = (ev) => {
   if (ev && typeof ev.message === 'string' && ev.message.trim().length > 0) {
     showNotice(ev.message.trim(), 'warn', 5000);
   }
   refreshRuntimeStatus();
+  toolsController.refreshPolicy();
 };
 
 // ==================== Initial Bootstrap ====================
@@ -1874,10 +1863,13 @@ adaptEmbeddedPortraitChrome();
 updateFileUI();
 loadSandboxExample('reduce');
 setSandboxStatus('');
+renderToolsPolicy(policyEls, toolsController.getState());
+renderTaskProgress(taskEls, []);
 // Start with clean empty draft immediately (zero auto-send), then reconcile once loadHistory() resolves
-startNewChat({ silent: true, skipPersist: true });
+chatController.startNewChat({ silent: true, skipPersist: true });
 updateModelUI();
 updateRuntimeUI();
-initHistory();
+chatController.init();
 refreshModelStatus();
 refreshRuntimeStatus();
+toolsController.init();
