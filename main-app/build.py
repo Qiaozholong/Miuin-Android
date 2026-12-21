@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible local APK builder for the Miuin main app 0.9.0-preview03.
+"""Reproducible local APK builder for the Miuin main app 0.9.0-preview04.
 
 The main app intentionally contains NO PRoot binaries, Ubuntu rootfs, LinuxRunner, or same-UID
 shell fallback. It compiles Android resources with aapt2, Java 8 sources + Rhino jar with
@@ -25,8 +25,8 @@ from typing import Any
 IS_WINDOWS = os.name == "nt"
 DEFAULT_MIN_SDK = 26
 DEFAULT_TARGET_SDK = 35
-DEFAULT_VERSION_CODE = 3
-DEFAULT_VERSION_NAME = "0.9.0-preview03"
+DEFAULT_VERSION_CODE = 4
+DEFAULT_VERSION_NAME = "0.9.0-preview04"
 EXPECTED_PACKAGE = "dev.miuin.app"
 DEFAULT_R_PACKAGE = "dev.miuin.app"
 EXPECTED_LABEL = "Miuin"
@@ -61,6 +61,9 @@ REQUIRED_DEX_STRINGS = (
     b"Ldev/miuin/app/ModelClient;",
     b"Ldev/miuin/app/SettingsActivity;",
     b"Ldev/miuin/app/ModelConfigStore;",
+    b"Ldev/miuin/app/HistoryStore;",
+    b"Ldev/miuin/app/HistoryCodec;",
+    b"Ldev/miuin/app/ModelPresets;",
 )
 REQUIRED_ENTRIES = {
     "AndroidManifest.xml",
@@ -69,9 +72,14 @@ REQUIRED_ENTRIES = {
     "assets/index.html",
     "assets/portrait.html",
     "assets/ui.js",
+    "assets/view-chat.js",
+    "assets/view-history.js",
     "assets/bridge.js",
     "assets/agent.js",
-    "assets/portrait.html",
+    "assets/history.js",
+    "assets/render.js",
+    "assets/render.css",
+    "assets/style.css",
     "assets/core/index.js",
 }
 
@@ -560,7 +568,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     script_dir = Path(__file__).resolve().parent
     default_sdk = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
     default_jdk = os.environ.get("JAVA_HOME")
-    parser = argparse.ArgumentParser(description="Build and verify Miuin 0.9.0-preview03 main app APK.")
+    parser = argparse.ArgumentParser(description="Build and verify Miuin 0.9.0-preview04 main app APK.")
     parser.add_argument("--sdk", type=Path, default=Path(default_sdk) if default_sdk else None)
     parser.add_argument("--android-jar", type=Path, default=None)
     parser.add_argument("--build-tools", type=Path, default=None)

@@ -3,237 +3,405 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#10182b">
-<title>Miuin 0.9.0-preview03 · 离线 Mock / 可配置模型</title>
+<meta name="theme-color" content="#0b1020">
+<title>Miuin · 日常对话</title>
+<link rel="stylesheet" href="./render.css">
 <link rel="stylesheet" href="./style.css">
 </head>
 <body>
 <div id="app" class="app-shell">
-  <!-- Top Header -->
+  <!-- Minimal Daily-Use Top Bar -->
   <header class="top-bar">
-    <div class="brand-group">
-      <span class="brand-dot" aria-hidden="true"></span>
-      <div class="brand-stack">
-        <div class="brand-row">
-          <h1 class="brand-title">Miuin</h1>
-          <span id="modelBadge" class="mode-badge" title="默认离线 Mock；可在模型设置中启用 OpenAI 兼容 HTTPS 服务">离线 Mock</span>
-        </div>
-        <span id="appVersion" class="version-tag">0.9.0-preview03</span>
-      </div>
-    </div>
-    <div class="header-actions">
-      <button id="settingsBtn" class="ghost-btn" type="button">模型设置</button>
-      <button id="togglePortraitBtn" class="ghost-btn" type="button" aria-expanded="true" aria-controls="portraitStage">
-        收起立绘
+    <button
+      id="historyBtn"
+      class="icon-btn"
+      type="button"
+      aria-label="打开对话历史"
+      aria-expanded="false"
+      aria-controls="historyDrawer"
+      title="对话历史"
+    >
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 7h16M4 12h12M4 17h16"/>
+      </svg>
+    </button>
+
+    <button
+      id="settingsBtn"
+      class="model-pill-btn"
+      type="button"
+      aria-label="模型与设置"
+      title="打开模型与连接设置"
+    >
+      <span id="modelDot" class="model-dot" aria-hidden="true"></span>
+      <span class="brand-name">Miuin</span>
+      <span class="model-sep" aria-hidden="true">·</span>
+      <span id="modelBadge" class="model-name">离线模式</span>
+      <svg class="model-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3"/>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+      </svg>
+    </button>
+
+    <div class="top-right-actions">
+      <button
+        id="toolsBtn"
+        class="icon-btn"
+        type="button"
+        aria-label="工具箱"
+        aria-expanded="false"
+        aria-controls="toolsSheet"
+        title="文件、Runtime 与沙盒工具"
+      >
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+        </svg>
+        <span id="toolsIndicator" class="btn-dot" hidden aria-hidden="true"></span>
       </button>
-      <button id="resetBtn" class="ghost-btn" type="button">重置</button>
+
+      <button
+        id="newChatBtn"
+        class="icon-btn"
+        type="button"
+        aria-label="新建对话"
+        title="新建对话"
+      >
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+      </button>
     </div>
   </header>
 
-  <!-- Interactive Portrait Iframe (Same-Origin /portrait.html, compatible with private full portrait) -->
-  <section id="portraitStage" class="portrait-stage" aria-label="Miuin 互动立绘区域">
-    <iframe
-      id="portraitFrame"
-      src="/portrait.html"
-      title="Miuin 互动立绘"
-      loading="eager"
-      referrerpolicy="no-referrer"
-    ></iframe>
-  </section>
-
-  <!-- Workspace Mode Switcher -->
-  <nav class="workspace-tabs" role="tablist" aria-label="工作区切换">
+  <!-- Central Adaptive Portrait Stage (Same-Origin /portrait.html, compatible with both public & private portraits) -->
+  <div id="portraitWrap" class="portrait-wrap" data-state="idle">
+    <section id="portraitStage" class="portrait-stage" aria-label="Miuin 互动立绘区域">
+      <div class="portrait-aura" aria-hidden="true"></div>
+      <iframe
+        id="portraitFrame"
+        src="/portrait.html"
+        title="Miuin 互动立绘"
+        loading="eager"
+        referrerpolicy="no-referrer"
+      ></iframe>
+    </section>
     <button
-      id="tabChat"
-      class="tab-btn active"
+      id="togglePortraitBtn"
+      class="portrait-toggle-btn"
       type="button"
-      role="tab"
-      aria-selected="true"
-      aria-controls="panelChat"
-      data-tab="chat"
+      aria-expanded="true"
+      aria-controls="portraitStage"
+      aria-label="收起立绘"
     >
-      对话
+      <svg class="portrait-toggle-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M18 15l-6-6-6 6"/>
+      </svg>
+      <span id="togglePortraitLabel">收起</span>
     </button>
-    <button
-      id="tabSandbox"
-      class="tab-btn"
-      type="button"
-      role="tab"
-      aria-selected="false"
-      aria-controls="panelSandbox"
-      data-tab="sandbox"
-    >
-      沙盒 <span class="tab-sub">ES5</span>
-    </button>
-    <span id="hostBadge" class="host-pill" aria-live="polite">本地沙盒就绪</span>
-  </nav>
+  </div>
 
-  <!-- Main Workspace Area -->
-  <main class="workspace-main">
-    <!-- Chat Panel -->
-    <section
-      id="panelChat"
-      class="workspace-panel active"
-      role="tabpanel"
-      aria-labelledby="tabChat"
-    >
-      <!-- File Attachment Strip -->
-      <div class="file-strip" aria-label="当前导入文件">
-        <button id="pickFileBtn" class="soft-btn" type="button">导入文件</button>
-        <div id="fileChipEmpty" class="file-empty">
-          CSV / TXT / JSON（≤64 KiB）
-        </div>
-        <div id="fileChipLoaded" class="file-chip" hidden>
-          <span id="fileChipName" class="file-chip-name"></span>
-          <span id="fileChipSize" class="file-chip-size"></span>
-          <button id="previewFileBtn" class="mini-btn" type="button">预览</button>
-          <button id="clearFileBtn" class="mini-btn danger" type="button" aria-label="移除已导入文件">移除</button>
-        </div>
+  <!-- Main Chat Workspace -->
+  <main class="chat-main">
+    <!-- Transient Notice Toast (hidden by default; shown only for important alerts) -->
+    <div id="chatNotice" class="notice-banner" role="status" aria-live="polite" hidden>
+      <span id="chatNoticeText" class="notice-text"></span>
+      <button id="chatNoticeClose" class="notice-close" type="button" aria-label="关闭提示">×</button>
+    </div>
+
+    <!-- Scrollable Chat Thread -->
+    <div id="chatThread" class="chat-thread" role="log" aria-live="polite" aria-label="对话记录"></div>
+
+    <!-- Reactive State Indicator (thinking / streaming / running / approval) -->
+    <div id="activityStrip" class="activity-strip" role="status" aria-live="polite" hidden>
+      <span class="activity-dot" aria-hidden="true"></span>
+      <span id="activityText" class="activity-text"></span>
+    </div>
+
+    <!-- Floating Bottom Composer -->
+    <div class="composer-dock">
+      <!-- Attached File Pill (hidden unless a file is attached; never persisted to history) -->
+      <div id="attachStrip" class="attach-strip" hidden>
+        <span class="attach-icon" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+          </svg>
+        </span>
+        <span id="attachName" class="attach-name"></span>
+        <span id="attachSize" class="attach-size"></span>
+        <button id="attachPreviewBtn" class="mini-pill-btn" type="button">预览</button>
+        <button id="attachRemoveBtn" class="mini-pill-btn danger" type="button" aria-label="移除附件">移除</button>
       </div>
 
-      <!-- Quick Prompts -->
-      <div class="quick-bar" aria-label="快捷体验">
-        <span class="quick-label">快捷体验</span>
-        <div class="quick-chips">
-          <button
-            id="linuxQuickBtn"
-            class="chip-btn linux"
-            type="button"
-            data-quick='/linux python3 -c "print(6*7)"'
-            title='发送 /linux python3 -c "print(6*7)"（每次均需原生确认）'
-          >Linux 自检</button>
-          <button class="chip-btn" type="button" data-quick="现在几点，眨下眼">现在几点，眨下眼</button>
-          <button class="chip-btn" type="button" data-quick="汇总示例 CSV">汇总示例 CSV</button>
-          <button class="chip-btn" type="button" data-quick="汇总当前 CSV">汇总当前 CSV</button>
-        </div>
-      </div>
-
-      <!-- Optional Miuin Runtime status / install guidance -->
-      <div id="runtimeBanner" class="runtime-banner" role="status" aria-live="polite" hidden>
-        <div class="runtime-banner-text">
-          <span class="runtime-banner-title">可选 Linux 工具（Miuin Runtime）</span>
-          <span id="runtimeBannerMsg" class="runtime-banner-desc"></span>
-        </div>
-        <div class="runtime-banner-actions">
-          <button id="runtimeOpenBtn" class="mini-btn" type="button" hidden>打开 Miuin Runtime</button>
-          <button id="runtimeRecheckBtn" class="mini-btn mint" type="button">重新检测</button>
-        </div>
-      </div>
-
-      <!-- Plain-Text Chat Thread -->
-      <div id="chatThread" class="chat-thread" role="log" aria-live="polite" aria-label="对话记录"></div>
-
-      <!-- Status Banner -->
-      <div id="chatStatus" class="status-bar" role="status" aria-live="polite"></div>
-
-      <!-- Chat Composer -->
       <form id="chatForm" class="composer" novalidate>
-        <label class="sr-only" for="chatInput">输入聊天内容</label>
+        <button
+          id="quickAttachBtn"
+          class="composer-attach-btn"
+          type="button"
+          aria-label="导入文件"
+          title="导入 CSV / TXT / JSON 文件"
+        >
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+          </svg>
+        </button>
+
+        <label class="sr-only" for="chatInput">输入消息</label>
         <textarea
           id="chatInput"
           rows="1"
-          placeholder="输入消息，或 /linux uname -m"
+          placeholder="给 Miuin 发消息…"
+          autocomplete="off"
         ></textarea>
-        <div class="composer-footer">
-          <span id="linuxHint" class="composer-note">支持 /linux &lt;单行命令&gt;（需确认）· 失败保留原文</span>
-          <div class="composer-actions">
-            <button id="cancelChatBtn" class="cancel-btn" type="button" hidden>取消</button>
-            <button id="sendBtn" class="primary-btn" type="submit">发送</button>
-          </div>
+
+        <div class="composer-submit-slot">
+          <button id="sendBtn" class="send-btn" type="submit" aria-label="发送消息">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 19V5M5 12l7-7 7 7"/>
+            </svg>
+            <span class="send-btn-text">发送</span>
+          </button>
+          <button id="stopBtn" class="stop-btn" type="button" aria-label="停止当前任务" hidden>
+            <span class="stop-square" aria-hidden="true"></span>
+            <span class="send-btn-text">停止</span>
+          </button>
         </div>
       </form>
-    </section>
-
-    <!-- Sandbox Panel -->
-    <section
-      id="panelSandbox"
-      class="workspace-panel"
-      role="tabpanel"
-      aria-labelledby="tabSandbox"
-      hidden
-    >
-      <div class="sandbox-scroll">
-        <div class="sandbox-banner">
-          <span class="sandbox-banner-title">独立 ES5 沙盒</span>
-          <span class="sandbox-banner-desc">仅经 MiuinHost 在隔离进程执行（超时 3 秒），WebView 不执行脚本</span>
-        </div>
-
-        <!-- Built-in ES5 Examples -->
-        <div class="sandbox-examples" aria-label="内置脚本示例">
-          <span class="field-caption">示例</span>
-          <div class="example-chips">
-            <button class="chip-btn" type="button" data-example="reduce">数组求和 (reduce)</button>
-            <button class="chip-btn" type="button" data-example="summary">数值列汇总</button>
-            <button class="chip-btn" type="button" data-example="lines">文本行统计</button>
-            <button id="useFileInSandboxBtn" class="chip-btn accent" type="button" disabled>填入当前文件</button>
-          </div>
-        </div>
-
-        <!-- ES5 Function Body Editor -->
-        <div class="editor-card">
-          <div class="editor-head">
-            <label for="sandboxCode" class="editor-label">ES5 函数体（参数 <code>input</code>，需显式 <code>return</code>）</label>
-            <span id="codeBytes" class="byte-counter">0 / 8192 B</span>
-          </div>
-          <textarea
-            id="sandboxCode"
-            class="code-area"
-            rows="6"
-            spellcheck="false"
-            autocapitalize="off"
-            autocomplete="off"
-          ></textarea>
-        </div>
-
-        <!-- JSON Input Editor -->
-        <div class="editor-card">
-          <div class="editor-head">
-            <label for="sandboxInput" class="editor-label">输入 JSON</label>
-            <span id="inputBytes" class="byte-counter">0 / 65536 B</span>
-          </div>
-          <textarea
-            id="sandboxInput"
-            class="code-area"
-            rows="4"
-            spellcheck="false"
-            autocapitalize="off"
-            autocomplete="off"
-          ></textarea>
-        </div>
-
-        <!-- Sandbox Actions -->
-        <div class="sandbox-actions">
-          <button id="runSandboxBtn" class="primary-btn" type="button">运行沙盒</button>
-          <button id="cancelSandboxBtn" class="cancel-btn" type="button" disabled>取消运行</button>
-          <button id="clearSandboxBtn" class="ghost-btn" type="button">清空结果</button>
-        </div>
-
-        <div id="sandboxStatus" class="status-bar" role="status" aria-live="polite"></div>
-
-        <!-- Result Preview & Export -->
-        <div id="sandboxResultCard" class="result-card">
-          <div class="result-head">
-            <div class="result-meta">
-              <span id="sandboxBadge" class="result-badge idle">待运行</span>
-              <span id="sandboxTiming" class="result-timing"></span>
-            </div>
-            <div class="result-head-actions">
-              <button id="expandSandboxResultBtn" class="mini-btn" type="button" disabled>放大预览</button>
-              <button id="exportSandboxResultBtn" class="mini-btn mint" type="button" disabled>保存导出</button>
-            </div>
-          </div>
-          <div class="export-name-row">
-            <label for="sandboxExportName" class="export-name-label">导出文件名</label>
-            <input id="sandboxExportName" class="export-name-input" type="text" value="sandbox-result.json" spellcheck="false">
-          </div>
-          <pre id="sandboxOutput" class="result-pre">点击「运行沙盒」查看返回结果。</pre>
-        </div>
-      </div>
-    </section>
+    </div>
   </main>
 </div>
 
-<!-- Fullscreen / Sheet Plain-Text Preview Modal -->
+<!-- Local History Drawer -->
+<div id="historyDrawer" class="drawer-backdrop" role="dialog" aria-modal="true" aria-labelledby="historyTitle" hidden>
+  <aside class="drawer-panel">
+    <header class="drawer-head">
+      <div class="drawer-title-group">
+        <h2 id="historyTitle" class="drawer-title">对话历史</h2>
+        <span id="historyMeta" class="drawer-subtitle">正在读取本地记录…</span>
+      </div>
+      <button id="closeHistoryBtn" class="icon-btn subtle" type="button" aria-label="关闭对话历史">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6L6 18M6 6l12 12"/>
+        </svg>
+      </button>
+    </header>
+
+    <div class="drawer-actions">
+      <button id="drawerNewChatBtn" class="drawer-new-btn" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+        <span>开启新对话</span>
+      </button>
+    </div>
+
+    <div id="historyList" class="history-list" role="list" aria-label="历史会话列表"></div>
+
+    <footer class="drawer-foot">
+      <span class="drawer-version">Miuin 0.9.0-preview04</span>
+      <span id="historyCapHint" class="drawer-cap">最多 30 段会话</span>
+    </footer>
+  </aside>
+</div>
+
+<!-- Secondary Tools Sheet (Files/CSV, Runtime Activation, ES5 Sandbox) -->
+<div id="toolsSheet" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="toolsTitle" hidden>
+  <div class="sheet-panel">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <header class="sheet-head">
+      <h2 id="toolsTitle" class="sheet-title">工具与环境</h2>
+      <button id="closeToolsBtn" class="icon-btn subtle" type="button" aria-label="关闭工具箱">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6L6 18M6 6l12 12"/>
+        </svg>
+      </button>
+    </header>
+
+    <nav class="sheet-tabs" role="tablist" aria-label="工具分类">
+      <button id="toolsTabGeneral" class="sheet-tab active" type="button" role="tab" aria-selected="true" aria-controls="toolsPaneGeneral" data-sheet-tab="general">
+        文件与环境
+      </button>
+      <button id="toolsTabSandbox" class="sheet-tab" type="button" role="tab" aria-selected="false" aria-controls="toolsPaneSandbox" data-sheet-tab="sandbox">
+        隔离沙盒
+      </button>
+    </nav>
+
+    <!-- Pane 1: Files / CSV, Runtime Activation, Model & App Info -->
+    <div id="toolsPaneGeneral" class="sheet-body" role="tabpanel" aria-labelledby="toolsTabGeneral">
+      <!-- CSV & File Section -->
+      <section class="tool-card">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">文件与 CSV</h3>
+          <span class="tool-card-hint">UTF-8 · ≤ 64 KiB · 仅本次会话</span>
+        </div>
+        <p class="tool-card-desc">导入本地 CSV / TXT / JSON 文件用于汇总分析，或在对话中导出结果。原始文件内容不会写入历史记录。</p>
+
+        <div id="toolsFileEmpty" class="tool-file-empty">当前未附加文件</div>
+        <div id="toolsFileLoaded" class="tool-file-loaded" hidden>
+          <div class="tool-file-meta">
+            <span id="toolsFileName" class="tool-file-name"></span>
+            <span id="toolsFileSize" class="tool-file-size"></span>
+          </div>
+          <div class="tool-btn-row">
+            <button id="toolsPreviewFileBtn" class="soft-pill-btn" type="button">预览</button>
+            <button id="toolsSummarizeFileBtn" class="mint-pill-btn" type="button">汇总当前 CSV</button>
+            <button id="toolsClearFileBtn" class="soft-pill-btn danger" type="button">移除</button>
+          </div>
+        </div>
+
+        <div class="tool-btn-row">
+          <button id="toolsPickFileBtn" class="mint-pill-btn" type="button">导入本地文件</button>
+          <button id="toolsSampleCsvBtn" class="soft-pill-btn" type="button">汇总示例 CSV</button>
+        </div>
+      </section>
+
+      <!-- Runtime Activation Section -->
+      <section class="tool-card">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">Linux 工具（Miuin Runtime）</h3>
+          <span id="runtimeStatePill" class="status-pill">检测中</span>
+        </div>
+        <p id="runtimeStatusDesc" class="tool-card-desc">正在检查可选 Miuin Runtime 连接状态…</p>
+        <div class="tool-btn-row">
+          <button id="runtimeOpenBtn" class="mint-pill-btn" type="button" hidden>打开 Miuin Runtime</button>
+          <button id="runtimeRecheckBtn" class="soft-pill-btn" type="button">重新检测</button>
+        </div>
+        <p class="tool-card-footnote">在对话中输入 <code>/linux &lt;单行命令&gt;</code> 可显式执行命令；每次执行均需原生弹窗确认，不会自动重放。</p>
+      </section>
+
+      <!-- Model & Connection Section -->
+      <section class="tool-card">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">模型服务</h3>
+          <span id="toolsModelStatePill" class="status-pill">离线模式</span>
+        </div>
+        <p id="toolsModelDesc" class="tool-card-desc">当前使用本地离线模式。可在设置中配置 OpenAI / DeepSeek 兼容 HTTPS 服务，密钥仅加密保存在原生层。</p>
+        <div class="tool-btn-row">
+          <button id="toolsSettingsBtn" class="soft-pill-btn" type="button">打开模型设置</button>
+        </div>
+      </section>
+
+      <div class="sheet-version-row">
+        <span>Miuin 0.9.0-preview04</span>
+        <span id="toolsHostStatus">检查宿主连接…</span>
+      </div>
+    </div>
+
+    <!-- Pane 2: Isolated ES5 Sandbox -->
+    <div id="toolsPaneSandbox" class="sheet-body" role="tabpanel" aria-labelledby="toolsTabSandbox" hidden>
+      <div class="sandbox-intro">
+        在独立隔离进程中运行 ES5 函数体（超时 3 秒），WebView 自身不执行脚本。
+      </div>
+
+      <div class="sandbox-examples" aria-label="内置示例">
+        <button class="soft-pill-btn" type="button" data-example="reduce">数组求和</button>
+        <button class="soft-pill-btn" type="button" data-example="summary">数值列汇总</button>
+        <button class="soft-pill-btn" type="button" data-example="lines">文本行统计</button>
+        <button id="useFileInSandboxBtn" class="soft-pill-btn accent" type="button" disabled>填入当前文件</button>
+      </div>
+
+      <div class="editor-card">
+        <div class="editor-head">
+          <label for="sandboxCode" class="editor-label">ES5 函数体（参数 <code>input</code>，需 <code>return</code>）</label>
+          <span id="codeBytes" class="byte-counter">0 / 8192 B</span>
+        </div>
+        <textarea
+          id="sandboxCode"
+          class="code-area"
+          rows="5"
+          spellcheck="false"
+          autocapitalize="off"
+          autocomplete="off"
+        ></textarea>
+      </div>
+
+      <div class="editor-card">
+        <div class="editor-head">
+          <label for="sandboxInput" class="editor-label">输入 JSON</label>
+          <span id="inputBytes" class="byte-counter">0 / 65536 B</span>
+        </div>
+        <textarea
+          id="sandboxInput"
+          class="code-area"
+          rows="4"
+          spellcheck="false"
+          autocapitalize="off"
+          autocomplete="off"
+        ></textarea>
+      </div>
+
+      <div class="tool-btn-row">
+        <button id="runSandboxBtn" class="mint-pill-btn" type="button">运行沙盒</button>
+        <button id="cancelSandboxBtn" class="soft-pill-btn danger" type="button" disabled>取消运行</button>
+        <button id="clearSandboxBtn" class="soft-pill-btn" type="button">清空结果</button>
+      </div>
+
+      <div id="sandboxStatus" class="sandbox-status" role="status" aria-live="polite"></div>
+
+      <div id="sandboxResultCard" class="result-card">
+        <div class="result-head">
+          <div class="result-meta">
+            <span id="sandboxBadge" class="result-badge idle">待运行</span>
+            <span id="sandboxTiming" class="result-timing"></span>
+          </div>
+          <div class="result-head-actions">
+            <button id="expandSandboxResultBtn" class="mini-pill-btn" type="button" disabled>放大预览</button>
+            <button id="exportSandboxResultBtn" class="mini-pill-btn mint" type="button" disabled>保存导出</button>
+          </div>
+        </div>
+        <div class="export-name-row">
+          <label for="sandboxExportName" class="export-name-label">导出文件名</label>
+          <input id="sandboxExportName" class="export-name-input" type="text" value="sandbox-result.json" spellcheck="false">
+        </div>
+        <pre id="sandboxOutput" class="result-pre">点击「运行沙盒」查看返回结果。</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Edit & Branch Dialog -->
+<div id="editModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editModalTitle" hidden>
+  <div class="modal-card">
+    <header class="modal-head">
+      <h2 id="editModalTitle" class="modal-title">编辑并分支重发</h2>
+      <button id="editCloseBtn" class="icon-btn subtle" type="button" aria-label="关闭编辑窗口">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6L6 18M6 6l12 12"/>
+        </svg>
+      </button>
+    </header>
+    <div class="modal-body">
+      <p id="editBranchNote" class="modal-note">原对话将完整保留；修改后的内容会从此处创建新的分支对话并重新发送。</p>
+      <label class="sr-only" for="editTextarea">修改消息内容</label>
+      <textarea id="editTextarea" class="edit-textarea" rows="4"></textarea>
+    </div>
+    <footer class="modal-foot">
+      <button id="editCancelBtn" class="soft-pill-btn" type="button">取消</button>
+      <button id="editConfirmBtn" class="mint-pill-btn" type="button">分支并发送</button>
+    </footer>
+  </div>
+</div>
+
+<!-- Confirmation Dialog (Delete Session / Explicit Confirm) -->
+<div id="confirmModal" class="modal-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmDesc" hidden>
+  <div class="modal-card compact">
+    <header class="modal-head">
+      <h2 id="confirmTitle" class="modal-title">确认操作</h2>
+    </header>
+    <div class="modal-body">
+      <p id="confirmDesc" class="modal-note"></p>
+    </div>
+    <footer class="modal-foot">
+      <button id="confirmCancelBtn" class="soft-pill-btn" type="button">取消</button>
+      <button id="confirmOkBtn" class="danger-pill-btn" type="button">确认删除</button>
+    </footer>
+  </div>
+</div>
+
+<!-- Plain-Text Fullscreen Preview Modal -->
 <div id="previewModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="previewTitle" hidden>
   <div class="modal-sheet">
     <header class="modal-head">
@@ -242,8 +410,9 @@
         <span id="previewMeta" class="modal-meta"></span>
       </div>
       <div class="modal-actions">
-        <button id="modalExportBtn" class="mini-btn mint" type="button" hidden>保存导出</button>
-        <button id="modalCloseBtn" class="ghost-btn" type="button">关闭</button>
+        <button id="modalCopyBtn" class="mini-pill-btn" type="button">复制</button>
+        <button id="modalExportBtn" class="mini-pill-btn mint" type="button" hidden>保存导出</button>
+        <button id="modalCloseBtn" class="soft-pill-btn" type="button">关闭</button>
       </div>
     </header>
     <pre id="previewBody" class="modal-pre"></pre>

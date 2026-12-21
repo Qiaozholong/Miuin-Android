@@ -43,6 +43,7 @@ python runtime/build.py @opts --build-dir work/runtime --out work/Miuin-Runtime.
 ## 离线回归
 
 ```powershell
+node main-app/tests/history/run.mjs
 node main-app/tests/agent/run.mjs
 node main-app/tests/ui/test_bridge.mjs
 node main-app/tests/model/model_bridge.test.mjs
@@ -52,3 +53,5 @@ python runtime/tests/check_binding.py
 ```
 
 真机核验时先单独启动主应用，再安装并打开 Runtime。在主应用批准一次 Python 自检，拒绝一次命令，最后停止一次长任务并再次自检。
+
+界面测试需要 Python Playwright 和本地 Chrome 或 Chromium。运行 python main-app/tests/history/browser_test.py 和 python main-app/tests/ux/test_ux.py。两者使用模拟宿主和离线测试数据。
