@@ -1,4 +1,4 @@
-# Miuin Android · 0.9.0-preview05
+# Miuin Android · 0.9.0-preview06
 
 带互动立绘的 Android 对话助手。主应用可以独立运行。需要本地 Python 或 Shell 时，再安装同签名的 **Miuin Runtime preview02**。
 
@@ -6,6 +6,13 @@
 | --- | --- | --- |
 | [主应用](main-app/) | 离线 Mock、可选 OpenAI 兼容模型、隔离的 Rhino 脚本、CSV 汇总和导出 | Android 8.0+ |
 | [Runtime](runtime/) | Ubuntu Base 24.04.3、Python 3.12、PRoot、持久化工作区 | ARM64，无联网权限，独立应用 UID |
+
+## preview06
+
+- 助手预设、全局提示词、会话指令、上下文预览、估算、固定与排除。模型摘要需确认，可能计费。
+- 原生模型设置支持多配置、手动获取模型列表、采样参数和用量估算。
+- 联网默认询问。DuckDuckGo 网页搜索免密钥但可能限流，Brave Search 需单独密钥。仅读取公网 HTTPS，不跟随跳转。下载到 Runtime preview02 仅支持 64 KiB 以内的 UTF-8 文本。搜索词和结果可能交给外部服务。
+- 本版仅离线测试，以下设备验收记录对应 preview05。
 
 ## preview05
 

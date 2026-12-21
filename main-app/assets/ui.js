@@ -1,9 +1,10 @@
-// Miuin Android 0.9.0-preview05 — Mobile Daily-Use Chat UI Orchestration (ESM)
+// Miuin Android 0.9.0-preview06 — Mobile Daily-Use Chat UI Orchestration (ESM)
 // This module only binds DOM events and renders state. Portable state and data flow live in
 // render-independent controllers:
-//   - ui-chat-controller.js  (sessions, history, turns, streaming, branching)
-//   - ui-tools-controller.js (shared tool client, policy, session sync, task progress)
-//   - ui-workspace-controller.js (workspace navigation, preview/paging, create/edit/move/delete)
+//   - ui-chat-controller.js        (sessions, history, turns, streaming, reasoning, sources, branching)
+//   - ui-tools-controller.js       (shared tool client, policy, session sync, task progress)
+//   - ui-workspace-controller.js   (workspace navigation, preview/paging, create/edit/move/delete)
+//   - ui-preferences-controller.js (assistant settings, presets CRUD/JSON, context window, summary, pin/exclude)
 // Views (view-*.js) render DOM with text nodes only; raw tool args/output are never rendered.
 
 import { renderMarkdown } from './render.js';
@@ -26,6 +27,8 @@ import {
 import { createChatController, getLocalCommandKind } from './ui-chat-controller.js';
 import { createToolsController } from './ui-tools-controller.js';
 import { createWorkspaceController } from './ui-workspace-controller.js';
+import { createPreferencesController } from './ui-preferences-controller.js';
+import { loadPreview06Adapters } from './ui-preview06-adapters.js';
 import { workspaceAvailability } from './ui-tool-policy.js';
 import {
   getFriendlyToolName,
@@ -34,6 +37,8 @@ import {
   flashButtonFeedback,
   createEmptyStateNode,
   createToolActivityCard,
+  createReasoningFoldout,
+  buildSourcesStrip,
   buildMessageNode,
   buildErrorCard,
 } from './view-chat.js';
@@ -41,6 +46,7 @@ import { renderHistoryList } from './view-history.js';
 import { renderTaskProgress } from './view-tasks.js';
 import { renderToolsPolicy } from './view-tools.js';
 import { createWorkspaceView } from './view-workspace.js';
+import { createAssistantView } from './view-assistant.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -224,6 +230,70 @@ const sandboxExportName = $('#sandboxExportName');
 const expandSandboxResultBtn = $('#expandSandboxResultBtn');
 const exportSandboxResultBtn = $('#exportSandboxResultBtn');
 
+// Assistant & Context Sheet
+const assistantSheet = $('#assistantSheet');
+const assistantEls = {
+  sheetBackdrop: assistantSheet,
+  closeSheetBtn: $('#closeAssistantBtn'),
+  assistantBtn: $('#assistantBtn'),
+  assistantBtnLabel: $('#assistantBtnLabel'),
+  assistantDirtyDot: $('#assistantDirtyDot'),
+  contextMeterBtn: $('#contextMeterBtn'),
+  contextMeterFill: $('#contextMeterFill'),
+  contextMeterLabel: $('#contextMeterLabel'),
+  webIndicatorBtn: $('#webIndicatorBtn'),
+  webIndicatorLabel: $('#webIndicatorLabel'),
+  toolsWebStatePill: $('#toolsWebStatePill'),
+  toolsWebDesc: $('#toolsWebDesc'),
+  toolsWebSettingsBtn: $('#toolsWebSettingsBtn'),
+  tabSettings: $('#assistantTabSettings'),
+  tabContext: $('#assistantTabContext'),
+  paneSettings: $('#assistantPaneSettings'),
+  paneContext: $('#assistantPaneContext'),
+  prefDirtyPill: $('#prefDirtyPill'),
+  prefSaveBtn: $('#prefSaveBtn'),
+  prefDiscardBtn: $('#prefDiscardBtn'),
+  prefSaveStatus: $('#prefSaveStatus'),
+  prefGlobalPrompt: $('#prefGlobalPrompt'),
+  prefGlobalTokens: $('#prefGlobalTokens'),
+  presetCountHint: $('#presetCountHint'),
+  presetList: $('#presetList'),
+  presetNewBtn: $('#presetNewBtn'),
+  presetEditorCard: $('#presetEditorCard'),
+  presetNameInput: $('#presetNameInput'),
+  presetPromptInput: $('#presetPromptInput'),
+  presetDeleteBtn: $('#presetDeleteBtn'),
+  presetJsonArea: $('#presetJsonArea'),
+  presetExportBtn: $('#presetExportBtn'),
+  presetCopyJsonBtn: $('#presetCopyJsonBtn'),
+  presetImportBtn: $('#presetImportBtn'),
+  presetJsonStatus: $('#presetJsonStatus'),
+  prefSessionTitleHint: $('#prefSessionTitleHint'),
+  prefSessionInstruction: $('#prefSessionInstruction'),
+  promptPreviewTokens: $('#promptPreviewTokens'),
+  promptPreviewCaps: $('#promptPreviewCaps'),
+  promptPreviewText: $('#promptPreviewText'),
+  promptPreviewExpandBtn: $('#promptPreviewExpandBtn'),
+  ctxMeterBarFill: $('#ctxMeterBarFill'),
+  ctxMeterDetail: $('#ctxMeterDetail'),
+  ctxWindowPresetBtns: Array.from(document.querySelectorAll('[data-ctx-window]')),
+  prefContextWindow: $('#prefContextWindow'),
+  prefAutoCompact: $('#prefAutoCompact'),
+  ctxCompactedBadge: $('#ctxCompactedBadge'),
+  prefSessionSummary: $('#prefSessionSummary'),
+  prefCompactedCount: $('#prefCompactedCount'),
+  ctxLocalSummaryBtn: $('#ctxLocalSummaryBtn'),
+  ctxModelSummaryBtn: $('#ctxModelSummaryBtn'),
+  ctxClearSummaryBtn: $('#ctxClearSummaryBtn'),
+  ctxSummaryStatus: $('#ctxSummaryStatus'),
+  ctxMarksCount: $('#ctxMarksCount'),
+  ctxClearMarksBtn: $('#ctxClearMarksBtn'),
+  ctxMsgList: $('#ctxMsgList'),
+  ctxPreviewMeta: $('#ctxPreviewMeta'),
+  ctxPreviewList: $('#ctxPreviewList'),
+  ctxPreviewExpandBtn: $('#ctxPreviewExpandBtn'),
+};
+
 // Modals
 const editModal = $('#editModal');
 const editCloseBtn = $('#editCloseBtn');
@@ -248,12 +318,42 @@ const modalCloseBtn = $('#modalCloseBtn');
 
 // ==================== Shared Controllers ====================
 let chatController = null;
+let assistantView = null;
+let runtimeState = { state: 'unknown', ready: false, installed: false, message: '' };
+let lastKnownRuntimeReady = false;
+
 const toolsController = createToolsController({
   getSessionId: () => (chatController ? chatController.getActiveSessionId() : '') || '',
 });
+
+function computeRuntimeReady() {
+  const policy = toolsController.getState().policy;
+  if (policy && typeof policy.runtimeReady === 'boolean') {
+    return policy.runtimeReady;
+  }
+  return Boolean(runtimeState && (runtimeState.state === 'ready' || runtimeState.ready === true));
+}
+
+const preferencesController = createPreferencesController({
+  getActiveSessionId: () => (chatController ? chatController.getActiveSessionId() : '') || '',
+  onSaved: () => {
+    if (chatController) chatController.recreateAgent();
+    renderActiveSessionThread();
+    if (assistantView) assistantView.render();
+  },
+  onWebEnabledChanged: () => {
+    if (chatController) chatController.recreateAgent();
+    if (assistantView) assistantView.render();
+  },
+});
+
 chatController = createChatController({
   toolClient: toolsController.client,
   beforeTurn: (sessionId) => toolsController.ensureSession(sessionId),
+  getEffectivePreferences: (sessionId) =>
+    preferencesController.getEffective(sessionId, { useDraft: false }),
+  getRuntimeReady: () => computeRuntimeReady(),
+  getWebEnabled: () => Boolean(preferencesController.getState().webEnabled),
 });
 const workspaceController = createWorkspaceController({
   client: toolsController.client,
@@ -264,9 +364,7 @@ const workspaceController = createWorkspaceController({
 let activeSessionId = '';
 let modelState = { ready: false, enabled: false, hasKey: false, model: '', host: '' };
 
-let runtimeState = { state: 'unknown', ready: false, installed: false, message: '' };
-
-// Memory-only UI metadata per session (artifacts, tool summaries, attachment tags) — NEVER persisted
+// Memory-only UI metadata per session (artifacts, tool summaries, reasoning, sources, attachment tags) — NEVER persisted
 const sessionUiMeta = new Map();
 
 let currentFile = null; // null | { name: string, text: string } — memory only, never persisted
@@ -280,6 +378,8 @@ let activePortraitTicket = null;
 let activeTurnTicket = null; // { turnId, ticket, visibilityEpoch }
 let activeStream = null; // { turnId, row, bubble, text, rafId }
 let activeToolView = null; // { turnId, card, mounted }
+let activeReasoningView = null; // { turnId, foldout, mounted }
+let activeSourcesView = null; // { turnId, node }
 let optimisticRow = null;
 let activeErrorCard = null;
 
@@ -626,10 +726,66 @@ function handleToolViewEvent(ev) {
   scrollThreadToBottom(false);
 }
 
+function clearLiveTurnOverlays() {
+  if (activeReasoningView && activeReasoningView.foldout.element.parentNode) {
+    activeReasoningView.foldout.element.parentNode.removeChild(activeReasoningView.foldout.element);
+  }
+  activeReasoningView = null;
+  if (activeSourcesView && activeSourcesView.node && activeSourcesView.node.parentNode) {
+    activeSourcesView.node.parentNode.removeChild(activeSourcesView.node);
+  }
+  activeSourcesView = null;
+}
+
+function handleReasoningEvent(ev) {
+  if (!ev || ev.turnId !== activeTurnId || typeof ev.text !== 'string') return;
+  if (!activeReasoningView || activeReasoningView.turnId !== ev.turnId) {
+    activeReasoningView = {
+      turnId: ev.turnId,
+      foldout: createReasoningFoldout(ev.text, { streaming: true }),
+      mounted: false,
+    };
+  } else {
+    activeReasoningView.foldout.setText(ev.text, true);
+  }
+  if (!activeReasoningView.mounted && activeReasoningView.foldout.hasText()) {
+    activeReasoningView.mounted = true;
+    if (activeStream && activeStream.row && activeStream.row.parentNode === chatThread) {
+      chatThread.insertBefore(activeReasoningView.foldout.element, activeStream.row);
+    } else {
+      chatThread.append(activeReasoningView.foldout.element);
+    }
+  }
+  scrollThreadToBottom(false);
+}
+
+function handleSourcesEvent(ev) {
+  if (!ev || ev.turnId !== activeTurnId || !Array.isArray(ev.sources) || ev.sources.length === 0) {
+    return;
+  }
+  if (activeSourcesView && activeSourcesView.node && activeSourcesView.node.parentNode) {
+    activeSourcesView.node.parentNode.removeChild(activeSourcesView.node);
+  }
+  const node = buildSourcesStrip(ev.sources, { onOpenSource: handleOpenSource });
+  if (node) {
+    activeSourcesView = { turnId: ev.turnId, node };
+    chatThread.append(node);
+    scrollThreadToBottom(false);
+  }
+}
+
+function handleOpenSource(url) {
+  const res = preferencesController.openSource(url);
+  if (!res || !res.ok) {
+    showNotice((res && res.error) || '无法打开该来源链接。', 'error', 4000);
+  }
+}
+
 function handleTurnStart(ev) {
   activeTurnId = ev.turnId;
   activeTurnTicket = null;
   clearActiveErrorCard();
+  clearLiveTurnOverlays();
   const emptyEl = chatThread.querySelector('#emptyState');
   if (emptyEl) emptyEl.remove();
 
@@ -702,24 +858,31 @@ function handleTurnEnd(ev) {
       toolTracker.card.element.parentNode.removeChild(toolTracker.card.element);
     }
     activeToolView = null;
+    clearLiveTurnOverlays();
     turnToolTimeline = null;
 
     if (ev.droppedCount > 0) {
       sessionUiMeta.delete(ev.sessionId);
+      preferencesController.onMessagesTrimmed(ev.sessionId, ev.droppedCount);
     } else {
       const metaMap = ensureSessionMetaMap(ev.sessionId);
       if (ev.fileSnapshot) {
         metaMap.set(ev.userIdx, { fileName: ev.fileSnapshot.name });
       }
-      if (ev.result.artifact || toolSnapshot) {
+      const hasReasoning = typeof ev.reasoning === 'string' && ev.reasoning.trim().length > 0;
+      const hasSources = Array.isArray(ev.sources) && ev.sources.length > 0;
+      if (ev.result.artifact || toolSnapshot || hasReasoning || hasSources) {
         metaMap.set(ev.assistantIdx, {
           artifact: ev.result.artifact || null,
           toolEntries: toolSnapshot,
+          reasoning: hasReasoning ? ev.reasoning : '',
+          sources: hasSources ? ev.sources : null,
         });
       }
     }
-    if (Array.isArray(ev.removedIds)) {
+    if (Array.isArray(ev.removedIds) && ev.removedIds.length > 0) {
       for (const id of ev.removedIds) sessionUiMeta.delete(id);
+      preferencesController.onSessionsDeleted(ev.removedIds);
     }
 
     chatInput.value = '';
@@ -727,6 +890,7 @@ function handleTurnEnd(ev) {
     setReactiveState('idle');
     renderActiveSessionThread();
     refreshHistoryDrawer();
+    if (assistantView) assistantView.render();
 
     const reaction = ev.result && ev.result.reaction;
     const reactionValid = reaction === 'wink' || reaction === 'smile' || reaction === 'surprise';
@@ -767,6 +931,7 @@ function handleTurnEnd(ev) {
     toolTracker.card.element.parentNode.removeChild(toolTracker.card.element);
   }
   activeToolView = null;
+  clearLiveTurnOverlays();
   turnToolTimeline = null;
   if (activeTurnTicket && activePortraitTicket === activeTurnTicket.ticket) {
     activePortraitTicket = null;
@@ -829,6 +994,7 @@ function handleAborted(ev) {
     activeToolView.card.element.parentNode.removeChild(activeToolView.card.element);
   }
   activeToolView = null;
+  clearLiveTurnOverlays();
   turnToolTimeline = null;
   activeTurnTicket = null;
   if (ev && ev.wasBusy) {
@@ -847,6 +1013,10 @@ function renderActiveSessionThread() {
     return;
   }
   const metaMap = sessionUiMeta.get(sess.id);
+  const effPrefs = preferencesController.getEffective(sess.id, { useDraft: false });
+  const pinnedSet = new Set(effPrefs.pinned);
+  const excludedSet = new Set(effPrefs.excluded);
+
   for (let i = 0; i < sess.messages.length; i += 1) {
     const msg = sess.messages[i];
     const meta = metaMap ? metaMap.get(i) : null;
@@ -858,11 +1028,24 @@ function renderActiveSessionThread() {
       fileName: meta ? meta.fileName : null,
       artifact: meta ? meta.artifact : null,
       toolEntries: meta ? meta.toolEntries : null,
+      reasoning: meta ? meta.reasoning : '',
+      sources: meta ? meta.sources : null,
+      isPinned: pinnedSet.has(i),
+      isExcluded: excludedSet.has(i),
       isLinuxOutput: isLinuxOut,
       byteCounter: utf8ByteLength,
       onCopy: handleCopyText,
       onEditResend: openEditModal,
       onRegenerate: handleRegenerate,
+      onTogglePin: async (msgIdx) => {
+        const res = await preferencesController.togglePin(sess.id, msgIdx);
+        if (!res || !res.ok) showNotice((res && res.error) || '更新固定状态失败。', 'error', 3600);
+      },
+      onToggleExclude: async (msgIdx) => {
+        const res = await preferencesController.toggleExclude(sess.id, msgIdx);
+        if (!res || !res.ok) showNotice((res && res.error) || '更新排除状态失败。', 'error', 3600);
+      },
+      onOpenSource: handleOpenSource,
       onPreviewText: (title, text, exportName) => openPreviewModal({ title, text, exportName }),
       onExportArtifact: (art) => handleExportText(art.name, art.text, null),
     });
@@ -938,6 +1121,12 @@ function handleChatEvent(ev) {
     case 'tool':
       handleToolViewEvent(ev);
       break;
+    case 'reasoning':
+      handleReasoningEvent(ev);
+      break;
+    case 'sources':
+      handleSourcesEvent(ev);
+      break;
     case 'turn-end':
       handleTurnEnd(ev);
       break;
@@ -966,21 +1155,30 @@ function handleSessionEvent(ev) {
         if (srcMeta.has(i)) dstMeta.set(i, { ...srcMeta.get(i) });
       }
     }
+    preferencesController.onSessionFork({
+      sourceId: ev.sourceId,
+      targetId: ev.sessionId,
+      prefixLength: ev.prefixLength,
+    });
   }
-  if (ev && Array.isArray(ev.removedIds)) {
+  if (ev && Array.isArray(ev.removedIds) && ev.removedIds.length > 0) {
     for (const id of ev.removedIds) sessionUiMeta.delete(id);
+    preferencesController.onSessionsDeleted(ev.removedIds);
   }
   if (ev && ev.reason === 'delete-switch' && ev.removedId) {
     sessionUiMeta.delete(ev.removedId);
+    preferencesController.onSessionsDeleted([ev.removedId]);
   }
   if (ev && ev.reason === 'delete' && ev.removedId) {
     sessionUiMeta.delete(ev.removedId);
+    preferencesController.onSessionsDeleted([ev.removedId]);
   }
 
   toolsController.setActiveSession(activeSessionId);
   renderTaskProgress(taskEls, toolsController.getTodos(activeSessionId));
   renderActiveSessionThread();
   refreshHistoryDrawer();
+  if (assistantView) assistantView.render();
 
   if (activeSessionId) {
     toolsController.ensureSession(activeSessionId);
@@ -1195,6 +1393,16 @@ async function refreshModelStatus() {
   }
   updateModelUI();
   chatController.applyModelStatus(modelState);
+  if (assistantView) assistantView.render();
+}
+
+function syncRuntimeReadyChange() {
+  const nextReady = computeRuntimeReady();
+  if (nextReady !== lastKnownRuntimeReady) {
+    lastKnownRuntimeReady = nextReady;
+    chatController.recreateAgent();
+  }
+  if (assistantView) assistantView.render();
 }
 
 async function refreshRuntimeStatus() {
@@ -1206,6 +1414,7 @@ async function refreshRuntimeStatus() {
       message: '当前环境未连接支持 Miuin Runtime 的宿主，Linux 工具不可用。',
     };
     updateRuntimeUI();
+    syncRuntimeReadyChange();
     return;
   }
   try {
@@ -1220,6 +1429,7 @@ async function refreshRuntimeStatus() {
     };
   }
   updateRuntimeUI();
+  syncRuntimeReadyChange();
 }
 
 function handleToolsState(toolsState) {
@@ -1227,6 +1437,7 @@ function handleToolsState(toolsState) {
   const activeId = chatController.getActiveSessionId();
   renderTaskProgress(taskEls, toolsController.getTodos(activeId));
   workspaceController.refreshAvailability();
+  syncRuntimeReadyChange();
   if (!toolsSheet.hidden && activeToolsTab === 'workspace' && toolsState.policyLoaded) {
     workspaceController.syncAvailability().catch(() => {});
   }
@@ -1374,6 +1585,31 @@ function closeToolsSheet() {
   toolsBtn.setAttribute('aria-expanded', 'false');
 }
 
+function openAssistantSheet(tab = 'settings') {
+  preferencesController.refreshWebEnabled();
+  if (assistantView) {
+    assistantView.switchTab(tab);
+    assistantView.render();
+  }
+  assistantSheet.hidden = false;
+  if (assistantEls.assistantBtn) assistantEls.assistantBtn.setAttribute('aria-expanded', 'true');
+  if (assistantEls.contextMeterBtn) assistantEls.contextMeterBtn.setAttribute('aria-expanded', 'true');
+  if (assistantEls.closeSheetBtn) assistantEls.closeSheetBtn.focus();
+}
+
+function closeAssistantSheet() {
+  assistantSheet.hidden = true;
+  if (assistantEls.assistantBtn) assistantEls.assistantBtn.setAttribute('aria-expanded', 'false');
+  if (assistantEls.contextMeterBtn) assistantEls.contextMeterBtn.setAttribute('aria-expanded', 'false');
+}
+
+function handleOpenWebSettings() {
+  const res = preferencesController.openWebSettings();
+  if (!res || !res.ok) {
+    showNotice((res && res.error) || '无法打开联网搜索设置。', 'error', 4000);
+  }
+}
+
 function openConfirmModal({ title, desc, okLabel = '确认', onConfirm }) {
   confirmTitle.textContent = title;
   confirmDesc.textContent = desc;
@@ -1410,6 +1646,41 @@ function closePreviewModal() {
   modalExportPayload = null;
   modalPreviewText = '';
 }
+
+// ==================== Assistant & Context View ====================
+assistantView = createAssistantView({
+  controller: preferencesController,
+  elements: assistantEls,
+  getActiveSession,
+  getRuntimeReady: () => computeRuntimeReady(),
+  isModelOnline: () => Boolean(modelState.ready && isModelBridgeAvailable()),
+  onOpenSheet: (tab) => openAssistantSheet(tab),
+  onCloseSheet: closeAssistantSheet,
+  onCopyText: handleCopyText,
+  onPreviewText: (title, text) => openPreviewModal({ title, text, exportName: null }),
+  onRequestDeletePreset: (preset) => {
+    openConfirmModal({
+      title: '删除助手预设？',
+      desc: `确定从草稿中删除预设「${preset.name}」吗？点击「保存设置」后正式生效。`,
+      okLabel: '确认删除',
+      onConfirm: () => {
+        preferencesController.deletePreset(preset.id);
+      },
+    });
+  },
+  onRequestModelSummary: (sessionId, messages) => {
+    openConfirmModal({
+      title: '确认使用模型生成摘要？',
+      desc: '将把当前对话的历史消息发送给已启用的模型服务以生成摘要，可能产生一次模型请求与费用。请确认是否继续？',
+      okLabel: '确认生成',
+      onConfirm: () => {
+        preferencesController.generateModelSummary(sessionId, messages, { userConfirmed: true });
+      },
+    });
+  },
+  onOpenWebSettings: handleOpenWebSettings,
+  onNotice: (text, tone) => showNotice(text, tone || '', 3400),
+});
 
 // ==================== Workspace View ====================
 const workspaceView = createWorkspaceView({
@@ -1814,6 +2085,8 @@ document.addEventListener('keydown', (e) => {
     closeEditModal();
   } else if (!previewModal.hidden) {
     closePreviewModal();
+  } else if (!assistantSheet.hidden) {
+    closeAssistantSheet();
   } else if (!toolsSheet.hidden) {
     closeToolsSheet();
   } else if (!historyDrawer.hidden) {
@@ -1840,6 +2113,7 @@ document.addEventListener('visibilitychange', () => {
     refreshRuntimeStatus();
     refreshModelStatus();
     toolsController.refreshPolicy();
+    preferencesController.refreshWebEnabled();
   }
 });
 window.addEventListener('pagehide', handleBackgroundHidden);
@@ -1848,6 +2122,8 @@ window.onMiuinHostResume = () => {
   refreshModelStatus();
   refreshRuntimeStatus();
   toolsController.refreshPolicy();
+  preferencesController.refreshWebEnabled();
+  if (assistantView) assistantView.render();
 };
 
 window.onMiuinHostNotice = (ev) => {
@@ -1856,6 +2132,7 @@ window.onMiuinHostNotice = (ev) => {
   }
   refreshRuntimeStatus();
   toolsController.refreshPolicy();
+  preferencesController.refreshWebEnabled();
 };
 
 // ==================== Initial Bootstrap ====================
@@ -1873,3 +2150,16 @@ chatController.init();
 refreshModelStatus();
 refreshRuntimeStatus();
 toolsController.init();
+loadPreview06Adapters()
+  .then((adapters) => {
+    preferencesController.setAdapters(adapters);
+    return preferencesController.init();
+  })
+  .then(() => {
+    chatController.recreateAgent();
+    renderActiveSessionThread();
+    if (assistantView) assistantView.render();
+  })
+  .catch(() => {
+    // Fallback adapters already active; keep UI responsive.
+  });

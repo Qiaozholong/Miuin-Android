@@ -3,6 +3,7 @@
 
 import { renderMarkdown } from './render.js';
 import { formatBytes, formatDurationMs } from './ui-format.js';
+import { sanitizeSources } from './ui-preview06-adapters.js';
 
 export { formatBytes, formatDurationMs };
 
@@ -29,6 +30,9 @@ const TOOL_LABELS = Object.freeze({
   execute_javascript: '隔离沙盒脚本',
   ask_user: '询问用户',
   todo_list: '任务清单',
+  web_search: '联网搜索',
+  web_fetch: '读取网页',
+  fetch_url: '读取网页',
 });
 
 export function getFriendlyToolName(name) {
@@ -361,6 +365,113 @@ export function buildArtifactCard(artifact, { byteCounter, onPreview, onExport }
   return card;
 }
 
+/**
+ * Collapsible reasoning foldout widget (strictly textContent, never raw HTML).
+ */
+export function createReasoningFoldout(initialText = '', { streaming = false } = {}) {
+  const details = document.createElement('details');
+  details.className = 'reasoning-foldout';
+
+  const summary = document.createElement('summary');
+  summary.className = 'reasoning-summary';
+
+  const dot = document.createElement('span');
+  dot.className = 'reasoning-dot';
+  dot.setAttribute('aria-hidden', 'true');
+
+  const label = document.createElement('span');
+  label.className = 'reasoning-label';
+
+  const meta = document.createElement('span');
+  meta.className = 'reasoning-meta';
+
+  const chevron = document.createElement('span');
+  chevron.className = 'reasoning-chevron';
+  chevron.setAttribute('aria-hidden', 'true');
+  chevron.textContent = '▾';
+
+  summary.append(dot, label, meta, chevron);
+
+  const body = document.createElement('div');
+  body.className = 'reasoning-body';
+
+  details.append(summary, body);
+
+  let currentText = '';
+
+  function setText(text, isStreaming = false) {
+    currentText = typeof text === 'string' ? text : '';
+    const trimmed = currentText.trim();
+    details.hidden = trimmed.length === 0;
+    details.classList.toggle('is-streaming', Boolean(isStreaming));
+    label.textContent = isStreaming ? '思考过程（生成中）' : '思考过程';
+    meta.textContent = trimmed.length > 0 ? `${trimmed.length} 字` : '';
+    body.textContent = currentText;
+  }
+
+  setText(initialText, streaming);
+
+  return {
+    element: details,
+    setText,
+    hasText: () => currentText.trim().length > 0,
+  };
+}
+
+/**
+ * Clickable verified source chips strip.
+ * Uses <button> elements invoking native confirmation via onOpenSource(url); never raw links.
+ */
+export function buildSourcesStrip(rawSources, { onOpenSource } = {}) {
+  const sources = sanitizeSources(rawSources);
+  if (sources.length === 0) return null;
+
+  const wrap = document.createElement('div');
+  wrap.className = 'sources-strip';
+  wrap.setAttribute('role', 'region');
+  wrap.setAttribute('aria-label', '已验证参考来源');
+
+  const head = document.createElement('div');
+  head.className = 'sources-head';
+  head.textContent = `参考来源（${sources.length} · 点击需原生确认）`;
+
+  const list = document.createElement('div');
+  list.className = 'sources-list';
+
+  for (let i = 0; i < sources.length; i += 1) {
+    const src = sources[i];
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'source-chip';
+    chip.dataset.sourceUrl = src.url;
+    chip.title = src.url;
+    chip.setAttribute('aria-label', `打开来源：${src.title}（${src.host}）`);
+
+    const idx = document.createElement('span');
+    idx.className = 'source-chip-idx';
+    idx.textContent = String(i + 1);
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'source-chip-title';
+    titleEl.textContent = src.title;
+
+    const hostEl = document.createElement('span');
+    hostEl.className = 'source-chip-host';
+    hostEl.textContent = src.host;
+
+    chip.append(idx, titleEl, hostEl);
+    chip.addEventListener('click', () => {
+      if (typeof onOpenSource === 'function') {
+        onOpenSource(src.url, src);
+      }
+    });
+    list.append(chip);
+  }
+
+  wrap.append(head, list);
+  return wrap;
+}
+
 export function buildMessageNode({
   role,
   text,
@@ -368,26 +479,58 @@ export function buildMessageNode({
   fileName = null,
   artifact = null,
   toolEntries = null,
+  reasoning = '',
+  sources = null,
+  isPinned = false,
+  isExcluded = false,
   isLinuxOutput = false,
   streaming = false,
   byteCounter,
   onCopy,
   onEditResend,
   onRegenerate,
+  onTogglePin,
+  onToggleExclude,
+  onOpenSource,
   onPreviewText,
   onExportArtifact,
 }) {
   const article = document.createElement('article');
   article.className = `msg ${role}`;
+  if (isPinned) article.classList.add('is-pinned');
+  if (isExcluded) article.classList.add('is-excluded');
   if (typeof index === 'number') {
     article.dataset.msgIndex = String(index);
   }
 
   const safeText = String(text ?? '');
 
+  if (isPinned || isExcluded) {
+    const badges = document.createElement('div');
+    badges.className = 'msg-context-badges';
+    if (isPinned) {
+      const pinBadge = document.createElement('span');
+      pinBadge.className = 'msg-context-badge pinned';
+      pinBadge.textContent = '已固定上下文';
+      badges.append(pinBadge);
+    }
+    if (isExcluded) {
+      const exBadge = document.createElement('span');
+      exBadge.className = 'msg-context-badge excluded';
+      exBadge.textContent = '已从上下文排除';
+      badges.append(exBadge);
+    }
+    article.append(badges);
+  }
+
   if (role === 'assistant' && Array.isArray(toolEntries) && toolEntries.length > 0) {
     const toolView = createToolActivityCard(toolEntries);
     article.append(toolView.element);
+  }
+
+  if (role === 'assistant' && typeof reasoning === 'string' && reasoning.trim().length > 0) {
+    const reasoningView = createReasoningFoldout(reasoning, { streaming });
+    article.append(reasoningView.element);
   }
 
   if (role === 'user' && fileName) {
@@ -425,6 +568,11 @@ export function buildMessageNode({
         onExport: onExportArtifact,
       })
     );
+  }
+
+  if (role === 'assistant' && Array.isArray(sources) && sources.length > 0) {
+    const sourcesNode = buildSourcesStrip(sources, { onOpenSource });
+    if (sourcesNode) article.append(sourcesNode);
   }
 
   if (!streaming) {
@@ -467,6 +615,30 @@ export function buildMessageNode({
         regenBtn.addEventListener('click', () => onRegenerate(index));
         actions.append(regenBtn);
       }
+    }
+
+    if (typeof index === 'number' && typeof onTogglePin === 'function') {
+      const pinBtn = document.createElement('button');
+      pinBtn.type = 'button';
+      pinBtn.className = isPinned ? 'msg-act-btn active-pin' : 'msg-act-btn';
+      pinBtn.dataset.msgAction = 'pin';
+      pinBtn.setAttribute('aria-pressed', String(Boolean(isPinned)));
+      pinBtn.setAttribute('aria-label', isPinned ? `取消固定第 ${index + 1} 条消息` : `固定第 ${index + 1} 条消息到上下文`);
+      pinBtn.textContent = isPinned ? '取消固定' : '固定';
+      pinBtn.addEventListener('click', () => onTogglePin(index));
+      actions.append(pinBtn);
+    }
+
+    if (typeof index === 'number' && typeof onToggleExclude === 'function') {
+      const exBtn = document.createElement('button');
+      exBtn.type = 'button';
+      exBtn.className = isExcluded ? 'msg-act-btn active-exclude' : 'msg-act-btn';
+      exBtn.dataset.msgAction = 'exclude';
+      exBtn.setAttribute('aria-pressed', String(Boolean(isExcluded)));
+      exBtn.setAttribute('aria-label', isExcluded ? `恢复第 ${index + 1} 条消息到上下文` : `从上下文排除第 ${index + 1} 条消息`);
+      exBtn.textContent = isExcluded ? '恢复上下文' : '排除';
+      exBtn.addEventListener('click', () => onToggleExclude(index));
+      actions.append(exBtn);
     }
 
     article.append(actions);

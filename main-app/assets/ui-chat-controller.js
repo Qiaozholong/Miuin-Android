@@ -21,6 +21,7 @@ import {
   extractCompletedPairs,
   buildPersistableStore,
 } from './ui-session-model.js';
+import { sanitizeSources } from './ui-preview06-adapters.js';
 
 const LOCAL_COMMAND_RE = /^\/(linux|python|files)(?=\s|$)/i;
 
@@ -57,6 +58,26 @@ function normalizeModelStatus(st) {
 export function createChatController(options = {}) {
   const toolClient = options.toolClient || null;
   const beforeTurn = typeof options.beforeTurn === 'function' ? options.beforeTurn : null;
+  const getEffectivePreferences =
+    typeof options.getEffectivePreferences === 'function' ? options.getEffectivePreferences : null;
+  const getRuntimeReady =
+    typeof options.getRuntimeReady === 'function' ? options.getRuntimeReady : () => false;
+  const getWebEnabled =
+    typeof options.getWebEnabled === 'function' ? options.getWebEnabled : () => false;
+  const agentFactory =
+    typeof options.agentFactory === 'function' ? options.agentFactory : createAgent;
+  const askModelFn =
+    typeof options.askModelFn === 'function' ? options.askModelFn : askModel;
+  const hasModelBridgeFn =
+    typeof options.hasModelBridge === 'function'
+      ? options.hasModelBridge
+      : () => {
+          try {
+            return isModelBridgeAvailable();
+          } catch (_) {
+            return false;
+          }
+        };
 
   const listeners = new Set();
   function subscribe(listener) {
@@ -93,12 +114,15 @@ export function createChatController(options = {}) {
 
   let agent = null;
   let agentEpoch = 0;
+  let pendingAgentRebuild = false;
   let chatBusy = false;
   let chatBusyKind = '';
   let chatEpoch = 0;
   let turnSeq = 0;
   let activeTurnSeq = 0;
   let activeStream = null; // { epoch, turnSeq, text }
+  let activeReasoning = null; // { epoch, turnSeq, text }
+  let activeSources = null; // { epoch, turnSeq, list }
 
   let modelState = normalizeModelStatus(null);
   let hasInitializedModelStatus = false;
@@ -120,7 +144,7 @@ export function createChatController(options = {}) {
 
   function hasModelBridge() {
     try {
-      return isModelBridgeAvailable();
+      return Boolean(hasModelBridgeFn());
     } catch (_) {
       return false;
     }
@@ -165,15 +189,87 @@ export function createChatController(options = {}) {
     emit({ type: 'stream', turnId: activeStream.turnSeq, text: activeStream.text });
   }
 
+  function appendReasoningDelta(expectedEpoch, expectedTurn, delta) {
+    if (
+      !activeReasoning ||
+      activeReasoning.epoch !== expectedEpoch ||
+      activeReasoning.turnSeq !== expectedTurn
+    ) {
+      return;
+    }
+    if (typeof delta !== 'string' || delta.length === 0) return;
+    activeReasoning.text += delta;
+    emit({ type: 'reasoning', turnId: activeReasoning.turnSeq, text: activeReasoning.text });
+  }
+
+  function handleSourcesEvent(boundEpoch, rawSources) {
+    if (boundEpoch !== chatEpoch) return;
+    if (!activeSources || activeSources.epoch !== boundEpoch || activeSources.turnSeq !== activeTurnSeq) {
+      return;
+    }
+    const clean = sanitizeSources(rawSources);
+    if (clean.length === 0) return;
+    const merged = sanitizeSources([...activeSources.list, ...clean]);
+    activeSources.list = merged;
+    emit({ type: 'sources', turnId: activeTurnSeq, sources: merged.slice() });
+  }
+
   function createNativeModelAdapter(boundEpoch) {
-    return async function nativeModel({ messages, tools }) {
+    return async function nativeModel({ messages, tools, onReasoning: agentOnReasoning } = {}) {
       const boundTurn = activeTurnSeq;
-      const response = await askModel(messages, tools, (ev) => {
+      let sawDirectReasoning = false;
+      const hadPriorReasoning = Boolean(
+        activeReasoning &&
+          activeReasoning.epoch === boundEpoch &&
+          activeReasoning.turnSeq === boundTurn &&
+          activeReasoning.text.length > 0
+      );
+      let separatedStep = !hadPriorReasoning;
+
+      const pushReasoning = (chunk) => {
         if (boundEpoch !== chatEpoch || boundTurn !== activeTurnSeq) return;
-        if (ev && ev.type === 'delta' && typeof ev.text === 'string') {
-          appendStreamDelta(boundEpoch, boundTurn, ev.text);
+        if (typeof chunk !== 'string' || chunk.length === 0) return;
+        if (!separatedStep) {
+          separatedStep = true;
+          appendReasoningDelta(boundEpoch, boundTurn, '\n\n');
         }
-      });
+        appendReasoningDelta(boundEpoch, boundTurn, chunk);
+        if (typeof agentOnReasoning === 'function') {
+          try {
+            agentOnReasoning(chunk);
+          } catch (_) {
+            // Observer errors must not break model calls.
+          }
+        }
+      };
+
+      const onReasoning = (text) => {
+        sawDirectReasoning = true;
+        pushReasoning(text);
+      };
+
+      const onEvent = (ev) => {
+        if (boundEpoch !== chatEpoch || boundTurn !== activeTurnSeq) return;
+        if (!ev || typeof ev !== 'object') return;
+        if (ev.type === 'delta' && typeof ev.text === 'string') {
+          appendStreamDelta(boundEpoch, boundTurn, ev.text);
+        } else if (ev.type === 'reasoning' && typeof ev.text === 'string' && !sawDirectReasoning) {
+          pushReasoning(ev.text);
+        }
+      };
+
+      const response = await askModelFn(messages, tools, onEvent, { onReasoning });
+      if (
+        boundEpoch === chatEpoch &&
+        boundTurn === activeTurnSeq &&
+        response &&
+        typeof response.reasoning === 'string' &&
+        response.reasoning.trim().length > 0 &&
+        !sawDirectReasoning &&
+        (!activeReasoning || activeReasoning.text.length === 0)
+      ) {
+        pushReasoning(response.reasoning);
+      }
       if (
         boundEpoch === chatEpoch &&
         boundTurn === activeTurnSeq &&
@@ -193,30 +289,70 @@ export function createChatController(options = {}) {
     emit({ type: 'tool', turnId: activeTurnSeq, ev });
   }
 
+  function readEffectivePrefs(sessionId) {
+    if (!getEffectivePreferences) return null;
+    try {
+      const eff = getEffectivePreferences(sessionId || '');
+      return eff && typeof eff === 'object' ? { ...eff } : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /**
-   * Constructs a fresh agent hydrated strictly from completed visible plain pairs.
+   * Constructs a fresh agent hydrated strictly from completed visible plain pairs
+   * and current session-scoped preferences / runtimeReady / webEnabled flags.
    */
   function rebuildAgentForSession(session) {
     agentEpoch += 1;
+    pendingAgentRebuild = false;
     const boundEpoch = chatEpoch;
     const pairs = session ? extractCompletedPairs(session.messages) : [];
     const useModel = Boolean(modelState.ready && hasModelBridge());
+    const runtimeReady = Boolean(getRuntimeReady());
+    const webEnabled = Boolean(getWebEnabled());
+    const preferences = readEffectivePrefs(session ? session.id : '');
+
     const opts = {
       run,
       linux,
       history: pairs,
       onTool: (ev) => handleToolEvent(boundEpoch, ev),
+      onSources: (sources) => handleSourcesEvent(boundEpoch, sources),
+      runtimeReady,
+      webEnabled,
     };
+    if (preferences) {
+      opts.preferences = preferences;
+    }
     if (useModel) {
       opts.model = createNativeModelAdapter(boundEpoch);
     }
     if (toolClient) {
       opts.toolClient = toolClient;
     }
-    agent = createAgent(opts);
+    agent = agentFactory(opts);
     agent.__mode = useModel ? 'model' : 'offline';
     agent.__epoch = boundEpoch;
+    agent.__runtimeReady = runtimeReady;
+    agent.__webEnabled = webEnabled;
     publish();
+    emit({
+      type: 'agent-rebuilt',
+      sessionId: session ? session.id : '',
+      agentEpoch,
+      runtimeReady,
+      webEnabled,
+    });
+  }
+
+  function recreateAgent() {
+    if (chatBusy) {
+      pendingAgentRebuild = true;
+      return false;
+    }
+    rebuildAgentForSession(getActiveSession());
+    return true;
   }
 
   // ==================== Cancellation ====================
@@ -265,6 +401,8 @@ export function createChatController(options = {}) {
     const wasBusy = chatBusy;
     if (chatBusy) {
       activeStream = null;
+      activeReasoning = null;
+      activeSources = null;
       chatBusy = false;
       chatBusyKind = '';
       cancelAll();
@@ -506,6 +644,8 @@ export function createChatController(options = {}) {
     chatBusy = true;
     chatBusyKind = busyKind;
     activeStream = { epoch: reqEpoch, turnSeq: reqTurn, text: '' };
+    activeReasoning = { epoch: reqEpoch, turnSeq: reqTurn, text: '' };
+    activeSources = { epoch: reqEpoch, turnSeq: reqTurn, list: [] };
     publish();
     emit({ type: 'busy', busy: true, kind: busyKind });
     emit({
@@ -571,6 +711,15 @@ export function createChatController(options = {}) {
           for (const r of removed) removedIds.push(r.id);
         }
 
+        const turnReasoning =
+          activeReasoning && activeReasoning.epoch === reqEpoch && activeReasoning.turnSeq === reqTurn
+            ? activeReasoning.text
+            : '';
+        const turnSources =
+          activeSources && activeSources.epoch === reqEpoch && activeSources.turnSeq === reqTurn
+            ? activeSources.list.slice()
+            : [];
+
         persistHistory();
         emit({
           type: 'turn-end',
@@ -587,6 +736,8 @@ export function createChatController(options = {}) {
           removedIds,
           isLocal,
           localKind,
+          reasoning: turnReasoning,
+          sources: turnSources,
         });
         publish();
         return { status: 'ok' };
@@ -612,6 +763,12 @@ export function createChatController(options = {}) {
           clearActiveStream();
           activeStream = null;
         }
+        if (activeReasoning && activeReasoning.turnSeq === reqTurn) {
+          activeReasoning = null;
+        }
+        if (activeSources && activeSources.turnSeq === reqTurn) {
+          activeSources = null;
+        }
         if (!succeeded) {
           emit({
             type: 'turn-end',
@@ -628,7 +785,11 @@ export function createChatController(options = {}) {
         }
         chatBusy = false;
         chatBusyKind = '';
-        publish();
+        if (pendingAgentRebuild) {
+          rebuildAgentForSession(getActiveSession());
+        } else {
+          publish();
+        }
         emit({ type: 'busy', busy: false, kind: '' });
       }
     }
@@ -688,6 +849,7 @@ export function createChatController(options = {}) {
     getActiveSessionId,
     getModelMode,
     applyModelStatus,
+    recreateAgent,
     init: initHistory,
     startNewChat,
     switchToSession,

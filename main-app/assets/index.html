@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="./render.css">
 <link rel="stylesheet" href="./style.css">
 <link rel="stylesheet" href="./style-preview05.css">
+<link rel="stylesheet" href="./style-preview06.css">
 </head>
 <body>
 <div id="app" class="app-shell">
@@ -118,6 +119,51 @@
 
   <!-- Main Chat Workspace -->
   <main class="chat-main">
+    <!-- Compact Assistant, Context Meter & Web Indicator Bar -->
+    <div id="contextBar" class="context-bar" role="region" aria-label="助手、上下文与联网状态">
+      <button
+        id="assistantBtn"
+        class="ctx-chip assistant-chip"
+        type="button"
+        aria-expanded="false"
+        aria-controls="assistantSheet"
+        aria-label="打开助手设定与系统提示词"
+        title="助手设定与系统提示词"
+      >
+        <span class="ctx-chip-icon" aria-hidden="true">✦</span>
+        <span id="assistantBtnLabel" class="ctx-chip-label">助手设定</span>
+        <span id="assistantDirtyDot" class="ctx-dirty-dot" hidden aria-hidden="true"></span>
+      </button>
+
+      <button
+        id="contextMeterBtn"
+        class="ctx-chip meter-chip"
+        type="button"
+        data-tone="ok"
+        aria-expanded="false"
+        aria-controls="assistantSheet"
+        aria-label="上下文 Token 用量，点击管理"
+        title="上下文管理与实际预览"
+      >
+        <span class="ctx-meter-track" aria-hidden="true">
+          <span id="contextMeterFill" class="ctx-meter-fill"></span>
+        </span>
+        <span id="contextMeterLabel" class="ctx-meter-label">0/8.2k</span>
+      </button>
+
+      <button
+        id="webIndicatorBtn"
+        class="ctx-chip web-chip"
+        type="button"
+        data-web="off"
+        aria-label="联网搜索未启用，点击打开联网设置"
+        title="联网搜索设置"
+      >
+        <span class="web-chip-dot" aria-hidden="true"></span>
+        <span id="webIndicatorLabel" class="ctx-chip-label">联网关</span>
+      </button>
+    </div>
+
     <!-- Transient Notice Toast (hidden by default; shown only for important alerts) -->
     <div id="chatNotice" class="notice-banner" role="status" aria-live="polite" hidden>
       <span id="chatNoticeText" class="notice-text"></span>
@@ -225,7 +271,7 @@
     <div id="historyList" class="history-list" role="list" aria-label="历史会话列表"></div>
 
     <footer class="drawer-foot">
-      <span class="drawer-version">Miuin 0.9.0-preview04</span>
+      <span class="drawer-version">Miuin 0.9.0-preview06</span>
       <span id="historyCapHint" class="drawer-cap">最多 30 段会话</span>
     </footer>
   </aside>
@@ -316,6 +362,18 @@
         <p class="tool-card-footnote">模式、会话/永久授权、超时与每回合预算均在原生设置中管理；工作区、Shell 与 Python 等工具结果可能发送给已启用模型服务商，请勿处理敏感数据。</p>
       </section>
 
+      <!-- Web Search Section -->
+      <section class="tool-card" id="webSearchCard">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">联网搜索</h3>
+          <span id="toolsWebStatePill" class="status-pill">未启用</span>
+        </div>
+        <p id="toolsWebDesc" class="tool-card-desc">当前未启用联网搜索。可在原生联网设置中开启；网页结果仅作为参考资料，不作为系统指令。</p>
+        <div class="tool-btn-row">
+          <button id="toolsWebSettingsBtn" class="soft-pill-btn" type="button">打开联网设置</button>
+        </div>
+      </section>
+
       <!-- Model & Connection Section -->
       <section class="tool-card">
         <div class="tool-card-head">
@@ -329,7 +387,7 @@
       </section>
 
       <div class="sheet-version-row">
-        <span>Miuin 0.9.0-preview04</span>
+        <span>Miuin 0.9.0-preview06</span>
         <span id="toolsHostStatus">检查宿主连接…</span>
       </div>
     </div>
@@ -526,6 +584,232 @@
         </section>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- Assistant Settings & Context Management Bottom Sheet -->
+<div id="assistantSheet" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="assistantTitle" hidden>
+  <div class="sheet-panel assistant-sheet-panel">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <header class="sheet-head">
+      <div class="sheet-head-left">
+        <h2 id="assistantTitle" class="sheet-title">助手与上下文</h2>
+        <span id="prefDirtyPill" class="status-pill ready">已保存</span>
+      </div>
+      <button id="closeAssistantBtn" class="icon-btn subtle" type="button" aria-label="关闭助手与上下文设置">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6L6 18M6 6l12 12"/>
+        </svg>
+      </button>
+    </header>
+
+    <nav class="sheet-tabs" role="tablist" aria-label="助手设置分类">
+      <button id="assistantTabSettings" class="sheet-tab active" type="button" role="tab" aria-selected="true" aria-controls="assistantPaneSettings">
+        助手设定
+      </button>
+      <button id="assistantTabContext" class="sheet-tab" type="button" role="tab" aria-selected="false" aria-controls="assistantPaneContext">
+        上下文管理
+      </button>
+    </nav>
+
+    <!-- Tab 1: Assistant Settings & Prompt Editor -->
+    <div id="assistantPaneSettings" class="sheet-body" role="tabpanel" aria-labelledby="assistantTabSettings">
+      <section class="tool-card" id="globalPromptCard">
+        <div class="tool-card-head">
+          <label class="tool-card-title" for="prefGlobalPrompt">全局 System Prompt</label>
+          <span id="prefGlobalTokens" class="tool-card-hint">0 字</span>
+        </div>
+        <p class="tool-card-desc">作用于所有对话的全局设定。编辑草稿不会自动保存，请点击底部「保存设置」。</p>
+        <textarea
+          id="prefGlobalPrompt"
+          class="pref-textarea"
+          rows="3"
+          maxlength="8000"
+          placeholder="可选：为所有对话添加角色、语气、输出结构等全局要求…"
+        ></textarea>
+      </section>
+
+      <section class="tool-card" id="presetsCard">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">助手预设</h3>
+          <span id="presetCountHint" class="tool-card-hint">暂无自定义预设</span>
+        </div>
+        <div id="presetList" class="preset-chip-list" role="group" aria-label="助手预设切换"></div>
+        <div class="tool-btn-row">
+          <button id="presetNewBtn" class="soft-pill-btn accent" type="button">新建预设</button>
+        </div>
+
+        <div id="presetEditorCard" class="preset-editor" hidden>
+          <div class="ws-field-head">
+            <label class="ws-field-label" for="presetNameInput">预设名称</label>
+            <button id="presetDeleteBtn" class="mini-pill-btn danger" type="button">删除预设</button>
+          </div>
+          <input
+            id="presetNameInput"
+            class="pref-input"
+            type="text"
+            maxlength="40"
+            placeholder="例如：代码审阅助手"
+          >
+          <label class="ws-field-label" for="presetPromptInput">预设提示词</label>
+          <textarea
+            id="presetPromptInput"
+            class="pref-textarea"
+            rows="3"
+            maxlength="8000"
+            placeholder="填写此预设的专用角色与任务指令…"
+          ></textarea>
+        </div>
+
+        <details id="presetJsonPanel" class="preset-json-panel">
+          <summary class="preset-json-summary">JSON 导入 / 导出（复制 / 粘贴）</summary>
+          <div class="preset-json-body">
+            <p class="tool-card-footnote">仅包含预设名称与提示词，不包含会话记录或任何密钥。</p>
+            <div class="tool-btn-row">
+              <button id="presetExportBtn" class="mini-pill-btn" type="button">生成导出 JSON</button>
+              <button id="presetCopyJsonBtn" class="mini-pill-btn" type="button">复制 JSON</button>
+              <button id="presetImportBtn" class="mini-pill-btn mint" type="button">导入 JSON</button>
+            </div>
+            <label class="sr-only" for="presetJsonArea">预设 JSON 文本</label>
+            <textarea
+              id="presetJsonArea"
+              class="code-area"
+              rows="4"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              placeholder='粘贴预设 JSON，例如 {"presets":[{"name":"翻译","prompt":"请自然翻译为中文"}]}'
+            ></textarea>
+            <p id="presetJsonStatus" class="pref-status" role="status" aria-live="polite" hidden></p>
+          </div>
+        </details>
+      </section>
+
+      <section class="tool-card" id="sessionInstructionCard">
+        <div class="tool-card-head">
+          <label class="tool-card-title" for="prefSessionInstruction">当前会话指令</label>
+          <span id="prefSessionTitleHint" class="tool-card-hint">仅作用于当前会话</span>
+        </div>
+        <textarea
+          id="prefSessionInstruction"
+          class="pref-textarea"
+          rows="2"
+          maxlength="4000"
+          placeholder="仅在当前对话生效的临时目标或约束（切换会话不会泄漏）…"
+        ></textarea>
+      </section>
+
+      <section class="tool-card" id="promptPreviewCard">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">最终 System Prompt 预览</h3>
+          <button id="promptPreviewExpandBtn" class="mini-pill-btn" type="button">放大预览</button>
+        </div>
+        <div class="prompt-preview-meta">
+          <span id="promptPreviewTokens" class="tool-card-hint">约 0 tokens</span>
+          <span id="promptPreviewCaps" class="tool-card-hint">Runtime：未就绪 · 联网：关闭</span>
+        </div>
+        <pre id="promptPreviewText" class="pref-preview-pre"></pre>
+      </section>
+    </div>
+
+    <!-- Tab 2: Context Window, Summary, Pin/Exclude & Actual Context Preview -->
+    <div id="assistantPaneContext" class="sheet-body" role="tabpanel" aria-labelledby="assistantTabContext" hidden>
+      <section class="tool-card" id="contextBudgetCard">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">上下文窗口与 Token 计量</h3>
+        </div>
+        <div class="ctx-meter-large-track" aria-hidden="true">
+          <div id="ctxMeterBarFill" class="ctx-meter-large-fill" data-tone="ok"></div>
+        </div>
+        <p id="ctxMeterDetail" class="tool-card-hint">估算 0 / 8192 tokens（0%）</p>
+
+        <div class="ctx-window-row">
+          <label class="ws-field-label" for="prefContextWindow">窗口上限（tokens）</label>
+          <input
+            id="prefContextWindow"
+            class="pref-input compact-num"
+            type="number"
+            min="512"
+            max="256000"
+            step="512"
+            value="32768"
+          >
+        </div>
+        <div class="tool-btn-row">
+          <button class="mini-pill-btn ctx-win-btn" type="button" data-ctx-window="4096">4K</button>
+          <button class="mini-pill-btn ctx-win-btn" type="button" data-ctx-window="8192">8K</button>
+          <button class="mini-pill-btn ctx-win-btn" type="button" data-ctx-window="16384">16K</button>
+          <button class="mini-pill-btn ctx-win-btn" type="button" data-ctx-window="32768">32K</button>
+        </div>
+
+        <label class="pref-toggle-row" for="prefAutoCompact">
+          <input id="prefAutoCompact" type="checkbox">
+          <span class="pref-toggle-text">
+            <strong>自动本地压缩</strong>
+            <small>超出预算时自动使用本地提取式压缩，保留固定消息与最新回合，不额外消耗模型调用。</small>
+          </span>
+        </label>
+      </section>
+
+      <section class="tool-card" id="contextSummaryCard">
+        <div class="tool-card-head">
+          <label class="tool-card-title" for="prefSessionSummary">对话摘要（可手动编辑）</label>
+          <span id="ctxCompactedBadge" class="status-pill">未启用摘要</span>
+        </div>
+        <textarea
+          id="prefSessionSummary"
+          class="pref-textarea"
+          rows="3"
+          maxlength="8000"
+          placeholder="可手动填写本会话的背景摘要，或点击下方按钮生成后再编辑…"
+        ></textarea>
+        <div class="ctx-window-row">
+          <label class="ws-field-label" for="prefCompactedCount">摘要替代前 N 条消息</label>
+          <input
+            id="prefCompactedCount"
+            class="pref-input compact-num"
+            type="number"
+            min="0"
+            max="100"
+            step="1"
+            value="0"
+          >
+        </div>
+        <div class="tool-btn-row">
+          <button id="ctxLocalSummaryBtn" class="soft-pill-btn" type="button">本地生成摘要</button>
+          <button id="ctxModelSummaryBtn" class="soft-pill-btn accent" type="button">模型生成摘要</button>
+          <button id="ctxClearSummaryBtn" class="mini-pill-btn danger" type="button">清空摘要</button>
+        </div>
+        <p id="ctxSummaryStatus" class="pref-status" role="status" aria-live="polite" hidden></p>
+      </section>
+
+      <section class="tool-card" id="contextPinsCard">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">按索引固定 / 排除消息</h3>
+          <button id="ctxClearMarksBtn" class="mini-pill-btn" type="button">重置标记</button>
+        </div>
+        <p id="ctxMarksCount" class="tool-card-hint">已固定 0 条 · 已排除 0 条</p>
+        <div id="ctxMsgList" class="ctx-msg-list" role="list" aria-label="当前会话消息固定与排除列表"></div>
+      </section>
+
+      <section class="tool-card" id="contextPreviewCard">
+        <div class="tool-card-head">
+          <h3 class="tool-card-title">实际上下文预览</h3>
+          <button id="ctxPreviewExpandBtn" class="mini-pill-btn" type="button">放大预览</button>
+        </div>
+        <p id="ctxPreviewMeta" class="tool-card-hint">发送 0 条历史/摘要</p>
+        <div id="ctxPreviewList" class="ctx-preview-list" role="list" aria-label="实际发送的上下文预览"></div>
+      </section>
+    </div>
+
+    <!-- Sticky Explicit Save Footer -->
+    <footer class="sheet-save-bar">
+      <p id="prefSaveStatus" class="pref-status" role="status" aria-live="polite" hidden></p>
+      <div class="sheet-save-actions">
+        <button id="prefDiscardBtn" class="soft-pill-btn" type="button" disabled>撤销更改</button>
+        <button id="prefSaveBtn" class="mint-pill-btn" type="button" disabled>保存设置</button>
+      </div>
+    </footer>
   </div>
 </div>
 

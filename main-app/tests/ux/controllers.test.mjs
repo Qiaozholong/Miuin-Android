@@ -31,6 +31,19 @@ import {
   getLocalCommandKind,
   isLocalCommand,
 } from '../../assets/ui-chat-controller.js';
+import {
+  PREF_LIMITS,
+  clampContextWindow,
+  serializePresetsJson,
+  parsePresetsJson,
+  sanitizeSources,
+  fallbackEffectivePreferences,
+  fallbackBuildSystemPrompt,
+  fallbackSummarizeHistory,
+  fallbackPreviewContext,
+  fallbackEstimateTokens,
+} from '../../assets/ui-preview06-adapters.js';
+import { createPreferencesController } from '../../assets/ui-preferences-controller.js';
 
 const passed = [];
 function test(name, fn) {
@@ -420,4 +433,296 @@ await test('local command classification and chat session state (DOM-free)', asy
   assert.equal(busyState.busy, false);
 });
 
-console.log(`\nALL PASSED: ${passed.length} preview05 controller/domain test groups.`);
+await test('preview06 adapters: JSON presets validation, window clamp & source sanitization', () => {
+  assert.equal(clampContextWindow(100), PREF_LIMITS.MIN_CONTEXT_WINDOW);
+  assert.equal(clampContextWindow(999999), PREF_LIMITS.MAX_CONTEXT_WINDOW);
+  assert.equal(clampContextWindow(16384), 16384);
+
+  const exported = serializePresetsJson({
+    globalPrompt: 'SECRET_GLOBAL_SHOULD_NOT_EXPORT',
+    presets: [{ id: 'p1', name: '翻译', prompt: '自然翻译' }],
+    activePresetId: 'p1',
+    sessions: { s1: { instruction: 'PRIVATE_SESSION' } },
+  });
+  assert.ok(!exported.includes('SECRET_GLOBAL_SHOULD_NOT_EXPORT'));
+  assert.ok(!exported.includes('PRIVATE_SESSION'));
+  const parsed = parsePresetsJson(exported);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.presets.length, 1);
+  assert.equal(parsed.activePresetId, 'p1');
+
+  const arrParsed = parsePresetsJson(JSON.stringify([{ name: '代码', prompt: '审阅代码' }]));
+  assert.equal(arrParsed.ok, true);
+  assert.equal(arrParsed.presets[0].name, '代码');
+
+  assert.equal(parsePresetsJson('').ok, false);
+  assert.equal(parsePresetsJson('{bad json').ok, false);
+  assert.equal(parsePresetsJson(JSON.stringify({ presets: [{ prompt: 'no name' }] })).ok, false);
+
+  const sources = sanitizeSources([
+    { url: 'https://example.org/docs?a=1', title: '文档' },
+    { url: 'https://example.org/docs?a=1', title: '重复' },
+    { url: 'javascript:alert(1)', title: '恶意' },
+    { url: 'data:text/html,boom', title: '数据' },
+    { url: 'http://insecure.example.net/guide', title: '非HTTPS' },
+    { url: 'https://docs.example.net/guide', title: '' },
+  ]);
+  assert.equal(sources.length, 2);
+  assert.equal(sources[0].url, 'https://example.org/docs?a=1');
+  assert.equal(sources[0].title, '文档');
+  assert.equal(sources[1].host, 'docs.example.net');
+});
+
+await test('preview06 preferences controller: explicit save, presets CRUD, session isolation & pin/exclude', async () => {
+  let savedPayloads = [];
+  let webFlag = false;
+  let webSettingsCalls = 0;
+  let openedSources = [];
+  let summaryCalls = [];
+  let onSavedCount = 0;
+
+  let stored = {
+    globalPrompt: '初始全局设定',
+    presets: [{ id: 'p-init', name: '默认助手', prompt: '保持简洁' }],
+    activePresetId: 'p-init',
+    contextWindow: 8192,
+    autoCompact: false,
+    sessions: {},
+  };
+
+  const prefsApi = {
+    async loadPreferences() {
+      return JSON.parse(JSON.stringify(stored));
+    },
+    async savePreferences(obj) {
+      stored = JSON.parse(JSON.stringify(obj));
+      savedPayloads.push(stored);
+      return true;
+    },
+    effectivePreferences(obj, sid) {
+      return fallbackEffectivePreferences(obj, sid);
+    },
+    openWebSettings() {
+      webSettingsCalls += 1;
+    },
+    openSource(url) {
+      openedSources.push(url);
+    },
+    webEnabled() {
+      return webFlag;
+    },
+    async requestSummary(messages) {
+      summaryCalls.push(messages);
+      return '模型生成的精炼摘要';
+    },
+  };
+
+  const contextApi = {
+    buildSystemPrompt: fallbackBuildSystemPrompt,
+    estimateTokens: fallbackEstimateTokens,
+    summarizeHistory: fallbackSummarizeHistory,
+    previewContext: fallbackPreviewContext,
+  };
+
+  let activeSid = 'sess-a';
+  const ctrl = createPreferencesController({
+    prefsApi,
+    contextApi,
+    getActiveSessionId: () => activeSid,
+    onSaved: () => {
+      onSavedCount += 1;
+    },
+  });
+
+  await ctrl.init();
+  assert.equal(ctrl.getState().dirty, false);
+  assert.equal(savedPayloads.length, 0);
+
+  // Draft edits must NOT auto-save
+  ctrl.setGlobalPrompt('更新后的全局提示词');
+  const created = ctrl.createPreset('审阅专家', '逐行检查安全问题');
+  assert.ok(created && created.id);
+  ctrl.updatePreset(created.id, { name: '安全审阅专家' });
+  ctrl.setSessionInstruction('sess-a', '只回答中文结论');
+  ctrl.setContextWindow(4096);
+  ctrl.setAutoCompact(true);
+  assert.equal(ctrl.getState().dirty, true);
+  assert.equal(savedPayloads.length, 0);
+
+  // Saved effective preferences stay untouched until explicit save
+  assert.equal(ctrl.getEffective('sess-a', { useDraft: false }).globalPrompt, '初始全局设定');
+  assert.equal(ctrl.getEffective('sess-a', { useDraft: true }).globalPrompt, '更新后的全局提示词');
+
+  // Pin/exclude on a message saves explicitly WITHOUT leaking unrelated dirty draft edits!
+  const pinRes = await ctrl.togglePin('sess-a', 0);
+  assert.equal(pinRes.ok, true);
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].globalPrompt, '初始全局设定');
+  assert.deepEqual(savedPayloads[0].sessions['sess-a'].pinned, [0]);
+  assert.equal(ctrl.getState().dirty, true);
+
+  // Exclude index 0 removes it from pinned (mutually exclusive)
+  await ctrl.toggleExclude('sess-a', 0);
+  assert.deepEqual(ctrl.getEffective('sess-a', { useDraft: false }).pinned, []);
+  assert.deepEqual(ctrl.getEffective('sess-a', { useDraft: false }).excluded, [0]);
+
+  // Explicit save persists draft
+  const saveRes = await ctrl.save();
+  assert.equal(saveRes.ok, true);
+  assert.equal(ctrl.getState().dirty, false);
+  assert.equal(ctrl.getEffective('sess-a', { useDraft: false }).globalPrompt, '更新后的全局提示词');
+  assert.equal(ctrl.getEffective('sess-a', { useDraft: false }).instruction, '只回答中文结论');
+  assert.equal(ctrl.getEffective('sess-a', { useDraft: false }).contextWindow, 4096);
+  assert.equal(ctrl.getEffective('sess-a', { useDraft: false }).autoCompact, true);
+
+  // Cross-session isolation: sess-b has no instruction/pins/excludes from sess-a
+  const effB = ctrl.getEffective('sess-b', { useDraft: false });
+  assert.equal(effB.instruction, '');
+  assert.deepEqual(effB.pinned, []);
+  assert.deepEqual(effB.excluded, []);
+
+  // Local summary & explicit user-confirmed model summary guard
+  const sampleHistory = [
+    { role: 'user', text: '第一问' },
+    { role: 'assistant', text: '第一答' },
+    { role: 'user', text: '第二问' },
+    { role: 'assistant', text: '第二答' },
+  ];
+  const localSum = ctrl.generateLocalSummary('sess-a', sampleHistory);
+  assert.equal(localSum.ok, true);
+  assert.equal(localSum.compactedCount, 2);
+
+  const unconfirmed = await ctrl.generateModelSummary('sess-a', sampleHistory, { userConfirmed: false });
+  assert.equal(unconfirmed.ok, false);
+  assert.equal(summaryCalls.length, 0);
+
+  const confirmed = await ctrl.generateModelSummary('sess-a', sampleHistory, { userConfirmed: true });
+  assert.equal(confirmed.ok, true);
+  assert.equal(summaryCalls.length, 1);
+  assert.equal(ctrl.getEffective('sess-a', { useDraft: true }).summary, '模型生成的精炼摘要');
+
+  // Discard reverts draft cleanly
+  ctrl.discardDraft();
+  assert.equal(ctrl.getState().dirty, false);
+  assert.equal(ctrl.getEffective('sess-a', { useDraft: true }).summary, '');
+
+  // JSON import/export & web helpers
+  const jsonText = ctrl.exportPresetsJson();
+  assert.ok(jsonText.includes('安全审阅专家'));
+  const imp = ctrl.importPresetsJson(JSON.stringify([{ id: 'imp-1', name: '导入预设', prompt: '内容' }]));
+  assert.equal(imp.ok, true);
+  assert.ok(ctrl.getState().draft.presets.some((p) => p.id === 'imp-1'));
+  ctrl.deletePreset('imp-1');
+  assert.ok(!ctrl.getState().draft.presets.some((p) => p.id === 'imp-1'));
+
+  webFlag = true;
+  assert.equal(ctrl.refreshWebEnabled(), true);
+  assert.equal(ctrl.openWebSettings().ok, true);
+  assert.equal(webSettingsCalls, 1);
+  assert.equal(ctrl.openSource('https://example.org').ok, true);
+  assert.deepEqual(openedSources, ['https://example.org']);
+  assert.equal(ctrl.openSource('javascript:alert(1)').ok, false);
+
+  // Prompt preview reflects runtimeReady & webEnabled dynamically
+  const pp = ctrl.getPromptPreview('sess-a', { runtimeReady: true, webEnabled: true, useDraft: false });
+  assert.ok(pp.prompt.includes('更新后的全局提示词'));
+  assert.ok(pp.prompt.includes('Runtime'));
+  assert.ok(pp.prompt.includes('联网搜索'));
+  assert.ok(onSavedCount >= 3);
+});
+
+await test('preview06 chat controller: agent options, recreate on change, onReasoning & onSources isolation', async () => {
+  const createdAgents = [];
+  let runtimeReady = false;
+  let webEnabled = false;
+  let activeInstruction = '指令A';
+  let askModelCalls = [];
+
+  const controller = createChatController({
+    getEffectivePreferences: () => ({
+      globalPrompt: '全局',
+      presetPrompt: '',
+      instruction: activeInstruction,
+      pinned: [0],
+      excluded: [],
+      summary: '',
+      compactedCount: 0,
+      contextWindow: 8192,
+      autoCompact: false,
+    }),
+    getRuntimeReady: () => runtimeReady,
+    getWebEnabled: () => webEnabled,
+    hasModelBridge: () => true,
+    askModelFn: async (messages, tools, onEvent, opts) => {
+      askModelCalls.push({ messages, tools, hasOnReasoning: Boolean(opts && typeof opts.onReasoning === 'function') });
+      if (opts && typeof opts.onReasoning === 'function') {
+        opts.onReasoning('第一步分析');
+        opts.onReasoning('，第二步验证');
+      }
+      if (typeof onEvent === 'function') {
+        onEvent({ type: 'delta', text: '最终结论' });
+      }
+      return { text: '最终结论' };
+    },
+    agentFactory: (opts) => {
+      createdAgents.push(opts);
+      return {
+        async send(text) {
+          if (typeof opts.onSources === 'function') {
+            opts.onSources([
+              { url: 'https://verified.example/ref', title: '权威来源' },
+              { url: 'javascript:alert(1)', title: '非法' },
+            ]);
+          }
+          if (typeof opts.model === 'function') {
+            const resp = await opts.model({ messages: [{ role: 'user', content: text }], tools: [] });
+            return { status: 'ok', text: resp.text };
+          }
+          return { status: 'ok', text: `echo:${text}` };
+        },
+        reset() {
+          return true;
+        },
+      };
+    },
+  });
+
+  const events = [];
+  controller.subscribe((ev) => events.push(ev));
+  controller.startNewChat({ silent: true, skipPersist: true });
+  controller.applyModelStatus({ ready: true, enabled: true, hasKey: true, model: 'test-model', host: 'api.test.local' });
+
+  assert.equal(createdAgents.length >= 2, true);
+  let lastOpts = createdAgents[createdAgents.length - 1];
+  assert.equal(lastOpts.runtimeReady, false);
+  assert.equal(lastOpts.webEnabled, false);
+  assert.equal(lastOpts.preferences.instruction, '指令A');
+
+  // Environment / preference change recreates agent
+  runtimeReady = true;
+  webEnabled = true;
+  activeInstruction = '指令B';
+  assert.equal(controller.recreateAgent(), true);
+  lastOpts = createdAgents[createdAgents.length - 1];
+  assert.equal(lastOpts.runtimeReady, true);
+  assert.equal(lastOpts.webEnabled, true);
+  assert.equal(lastOpts.preferences.instruction, '指令B');
+
+  // Submit turn: verifies onReasoning via options and validated onSources on turn-end
+  const res = await controller.submit('测试推理与来源');
+  assert.equal(res.status, 'ok');
+  assert.equal(askModelCalls.length, 1);
+  assert.equal(askModelCalls[0].hasOnReasoning, true);
+
+  const reasoningEvents = events.filter((e) => e.type === 'reasoning');
+  assert.equal(reasoningEvents.length, 2);
+  assert.equal(reasoningEvents[1].text, '第一步分析，第二步验证');
+
+  const turnEnd = events.find((e) => e.type === 'turn-end' && e.succeeded);
+  assert.ok(turnEnd);
+  assert.equal(turnEnd.reasoning, '第一步分析，第二步验证');
+  assert.equal(turnEnd.sources.length, 1);
+  assert.equal(turnEnd.sources[0].url, 'https://verified.example/ref');
+});
+
+console.log(`\nALL PASSED: ${passed.length} preview05/preview06 controller/domain test groups.`);
