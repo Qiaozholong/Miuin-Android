@@ -42,13 +42,19 @@ final class HistoryStore {
     static final String KEY_ALIAS = "miuin_history_key_v1";
     static final String FILE_NAME = "miuin-history.bin";
 
-    private static final String TMP_FILE_NAME = FILE_NAME + ".tmp";
+    private static final HistoryStore HISTORY = new HistoryStore(FILE_NAME, KEY_ALIAS);
+    static final HistoryStore PREFERENCES =
+            new HistoryStore("miuin-preferences.bin", "miuin_preferences_key_v1");
+    private final String fileName;
+    private final String alias;
     // Ciphertext (<= 2 MiB + 16 B tag) base64-expanded plus IV; 3 MiB is a safe upper bound.
     private static final int MAX_FILE_BYTES = 3 * 1024 * 1024;
     private static final int MAX_IV_LENGTH = 64;
     private static final Object LOCK = new Object();
 
-    private HistoryStore() {
+    private HistoryStore(String fileName, String alias) {
+        this.fileName = fileName;
+        this.alias = alias;
     }
 
     /**
@@ -57,8 +63,12 @@ final class HistoryStore {
      * or is invalid, so callers report a load failure instead of overwriting the data.
      */
     static String load(Context context) throws IOException {
+        return HISTORY.read(context);
+    }
+
+    String read(Context context) throws IOException {
         synchronized (LOCK) {
-            File file = new File(context.getFilesDir(), FILE_NAME);
+            File file = new File(context.getFilesDir(), fileName);
             if (!file.isFile()) {
                 return "";
             }
@@ -79,10 +89,10 @@ final class HistoryStore {
                 }
                 KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
                 ks.load(null);
-                if (!ks.containsAlias(KEY_ALIAS)) {
+                if (!ks.containsAlias(alias)) {
                     throw new IOException("history key missing");
                 }
-                SecretKey key = (SecretKey) ks.getKey(KEY_ALIAS, null);
+                SecretKey key = (SecretKey) ks.getKey(alias, null);
                 if (key == null) {
                     throw new IOException("history key missing");
                 }
@@ -96,7 +106,7 @@ final class HistoryStore {
                     java.util.Arrays.fill(plain, (byte) 0);
                 }
                 try {
-                    HistoryCodec.validate(json);
+                    validate(json);
                 } catch (IllegalArgumentException e) {
                     throw new IOException("history store invalid");
                 }
@@ -115,7 +125,11 @@ final class HistoryStore {
      * {@link IOException} when encryption or storage fails (existing data untouched).
      */
     static void save(Context context, String json) throws IOException {
-        HistoryCodec.validate(json);
+        HISTORY.write(context, json);
+    }
+
+    void write(Context context, String json) throws IOException {
+        validate(json);
         byte[] plain = json.getBytes(StandardCharsets.UTF_8);
         byte[] encrypted;
         try {
@@ -130,14 +144,29 @@ final class HistoryStore {
         }
     }
 
-    private static byte[] encrypt(Context context, byte[] plain) throws Exception {
+    private void validate(String json) {
+        if (this == HISTORY) {
+            HistoryCodec.validate(json);
+            return;
+        }
+        if (json == null || json.getBytes(StandardCharsets.UTF_8).length > 512 * 1024) {
+            throw new IllegalArgumentException("invalid settings size");
+        }
+        try {
+            MiniJson.parseObject(json);
+        } catch (MiniJson.JsonException e) {
+            throw new IllegalArgumentException("invalid settings");
+        }
+    }
+
+    private byte[] encrypt(Context context, byte[] plain) throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
-        if (!ks.containsAlias(KEY_ALIAS)) {
+        if (!ks.containsAlias(alias)) {
             KeyGenerator kg = KeyGenerator.getInstance(
                     KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
             KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
+                    alias,
                     KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                     .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -148,7 +177,7 @@ final class HistoryStore {
             kg.init(spec);
             kg.generateKey();
         }
-        SecretKey key = (SecretKey) ks.getKey(KEY_ALIAS, null);
+        SecretKey key = (SecretKey) ks.getKey(alias, null);
         if (key == null) {
             throw new IllegalStateException("keystore key unavailable");
         }
@@ -161,10 +190,10 @@ final class HistoryStore {
         return encoded.getBytes(StandardCharsets.US_ASCII);
     }
 
-    private static void writeAtomic(Context context, byte[] data) throws IOException {
+    private void writeAtomic(Context context, byte[] data) throws IOException {
         File dir = context.getFilesDir();
-        File tmp = new File(dir, TMP_FILE_NAME);
-        File target = new File(dir, FILE_NAME);
+        File tmp = new File(dir, fileName + ".tmp");
+        File target = new File(dir, fileName);
         FileOutputStream out = new FileOutputStream(tmp);
         try {
             out.write(data);

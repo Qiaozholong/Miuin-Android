@@ -279,10 +279,10 @@ function handleModelEvent(id, event) {
     entry.reject(new Error('宿主返回了无效的模型事件。'));
     return;
   }
-  if (event.type === 'delta') {
+  if (event.type === 'delta' || event.type === 'reasoning') {
     if (typeof entry.onEvent === 'function' && typeof event.text === 'string') {
       try {
-        entry.onEvent({ type: 'delta', text: event.text });
+        entry.onEvent({ type: event.type, text: event.text });
       } catch (_) {
         // UI streaming errors must never break the protocol.
       }
@@ -603,7 +603,7 @@ export function openRuntime() {
  * @param {(event: {type: 'delta', text: string}) => void} [onEvent]
  * @returns {Promise<{text?: string, toolCalls?: Array, usage?: object}>}
  */
-export async function askModel(messages, tools, onEvent) {
+export async function askModel(messages, tools, onEvent, options = {}) {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw makeBridgeError('模型请求消息无效。', 'INVALID_MODEL_REQUEST');
   }
@@ -622,14 +622,15 @@ export async function askModel(messages, tools, onEvent) {
   if (utf8ByteLength(requestJson) > LIMITS.MODEL_REQUEST_BYTES) {
     throw makeBridgeError('模型请求内容超过 256 KiB 限制。', 'MODEL_REQUEST_TOO_LARGE');
   }
-  const host = getHostMethod('modelAsk');
+  const method = options.summary ? 'summaryAsk' : 'modelAsk';
+  const host = getHostMethod(method);
   installCallbackReceiver();
   installModelEventReceiver();
   const id = createRequestId('model', '-');
   return new Promise((resolve, reject) => {
     pending.set(id, { kind: 'model', resolve, reject, onEvent });
     try {
-      host.modelAsk(id, requestJson);
+      host[method](id, requestJson);
     } catch (_) {
       pending.delete(id);
       reject(new Error('调用原生模型服务失败，请重试。'));
@@ -708,4 +709,22 @@ export function cancelToolCall(requestId) {
   }
   entry.reject(makeCancelledError('已取消本次工具调用。'));
   return true;
+}
+
+export async function preferencesIO(json) {
+  const save = json !== undefined;
+  const method = save ? 'preferencesSave' : 'preferencesLoad';
+  const host = getHostMethod(method);
+  installCallbackReceiver();
+  const id = createRequestId('prefs', '-');
+  return new Promise((resolve, reject) => {
+    pending.set(id, {kind: 'preferences', resolve, reject});
+    try {
+      if (save) host[method](id, json);
+      else host[method](id);
+    } catch {
+      pending.delete(id);
+      reject(new Error('无法访问助手设置。'));
+    }
+  });
 }
