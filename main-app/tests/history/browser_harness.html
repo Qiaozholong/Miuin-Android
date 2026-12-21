@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Miuin preview04 — render/history offline browser harness</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../../assets/render.css">
+<style>
+  html, body { margin: 0; padding: 0; background: #0d0a18; color: #efe9ff; font-family: system-ui, sans-serif; }
+  #stage { padding: 10px; max-width: 100%; }
+  #sink { padding: 10px; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="sink"></div>
+<script type="module">
+  import { renderMarkdown } from '../../assets/render.js';
+  window.__renderMarkdown = renderMarkdown;
+  window.__ready = true;
+</script>
+</body>
+</html>
