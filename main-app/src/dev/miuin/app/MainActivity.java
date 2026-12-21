@@ -162,7 +162,10 @@ public class MainActivity extends Activity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService historyExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService toolExecutor = Executors.newFixedThreadPool(4);
+    private final ExecutorService toolExecutor = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicBoolean runtimeBusy =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private Runnable deferredImport;
     private final ExecutorService modelExecutor = Executors.newSingleThreadExecutor();
     private final Object modelLock = new Object();
 
@@ -254,6 +257,11 @@ public class MainActivity extends Activity {
             return;
         }
         isForeground = true;
+        Runnable pendingImport = deferredImport;
+        deferredImport = null;
+        if (pendingImport != null) {
+            pendingImport.run();
+        }
         if (webView == null && !pendingWebViewRecreate) {
             attachFreshWebView();
         }
@@ -452,6 +460,8 @@ public class MainActivity extends Activity {
     }
 
     private void resetToolSession() {
+        policySettingsOpen = false;
+        deferredImport = null;
         if (toolController != null) {
             toolController.onPageNavigationOrReset();
         }
@@ -997,7 +1007,7 @@ public class MainActivity extends Activity {
             mainHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    if (destroyed) {
+                    if (!new AndroidToolHost().isForegroundForNewApproval() || runtimeBusy.get()) {
                         return;
                     }
                     try {
@@ -1650,7 +1660,11 @@ public class MainActivity extends Activity {
                 }
                 ToolRequestController controller = toolController;
                 if (controller != null) {
-                    controller.onImportPicked(id, displayName, text);
+                    if (!isForeground) {
+                        deferredImport = () -> controller.onImportPicked(id, displayName, text);
+                    } else {
+                        controller.onImportPicked(id, displayName, text);
+                    }
                 }
             }
         });
@@ -1883,7 +1897,21 @@ public class MainActivity extends Activity {
         @Override
         public void executeBackground(Runnable task) {
             if (!destroyed && task != null) {
-                toolExecutor.execute(task);
+                if (!runtimeBusy.compareAndSet(false, true)) {
+                    throw new java.util.concurrent.RejectedExecutionException();
+                }
+                try {
+                    toolExecutor.execute(() -> {
+                        try {
+                            task.run();
+                        } finally {
+                            runtimeBusy.set(false);
+                        }
+                    });
+                } catch (RuntimeException e) {
+                    runtimeBusy.set(false);
+                    throw e;
+                }
             }
         }
 

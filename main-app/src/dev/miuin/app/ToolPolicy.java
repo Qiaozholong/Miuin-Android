@@ -322,6 +322,10 @@ final class ToolPolicy {
         }
         if (p.mode == Mode.READONLY) {
             if (ToolCatalog.isSafeRead(tool)) {
+                if (rule == Rule.ASK && !p.permanentGrants.containsKey(tool)
+                        && (sessionGrants == null || !sessionGrants.containsKey(tool))) {
+                    return DecisionOutcome.ask(true, false);
+                }
                 return DecisionOutcome.allow();
             }
             return DecisionOutcome.deny("当前为只读模式，仅允许读取类工具。");

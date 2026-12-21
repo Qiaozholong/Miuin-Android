@@ -209,6 +209,20 @@ final class ToolRequestController {
     // Public entry points (main thread)
     // -------------------------------------------------------------------------
 
+    private String grantSessionId;
+
+    private void switchSession(String sessionId) {
+        grantSessionId = sessionId;
+        sessionGrants.clear();
+        // Invalidate dialogs before any delayed callback can grant a new session access.
+        for (ActiveRequest req : new ArrayList<ActiveRequest>(active.values())) {
+            if (req.stage == Stage.EXECUTING) {
+                cancelTransportOrLegacy(req);
+            }
+            finishRequest(req, false, "会话已切换，已取消上个会话的请求。", true);
+        }
+    }
+
     void handleToolRequest(String id, String sessionId, String tool, String argsJson) {
         if (destroyed) {
             return;
@@ -245,12 +259,16 @@ final class ToolRequestController {
             return;
         }
 
+        if (ToolCatalog.SESSION_CHANGED.equals(tool)
+                || (grantSessionId != null && !sessionId.equals(grantSessionId))) {
+            switchSession(sessionId);
+        }
+        grantSessionId = sessionId;
         if (ToolCatalog.TOOL_POLICY.equals(tool)) {
             host.deliverSuccess(id, buildPolicyJson());
             return;
         }
         if (ToolCatalog.SESSION_CHANGED.equals(tool)) {
-            sessionGrants.clear();
             host.deliverSuccess(id, "{}");
             return;
         }

@@ -356,6 +356,8 @@ public final class ToolPolicyTest {
                 decide(ro, "write_file", session("write_file")));
         assertEquals("readonly overrides allow exec", ToolPolicy.Decision.DENY,
                 decide(ro, "execute_python", session("execute_python")));
+        assertEquals("readonly respects explicit prompt", ToolPolicy.Decision.ASK,
+                decide(ro.withRule("grep", ToolPolicy.Rule.ASK), "grep", null));
         assertEquals("readonly safe read allowed", ToolPolicy.Decision.ALLOW,
                 decide(ro, "grep", null));
         ToolPolicy dis = ToolPolicy.defaults().withMode(ToolPolicy.Mode.DISABLED)
