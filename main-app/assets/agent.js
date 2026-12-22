@@ -1913,7 +1913,8 @@ export function createAgent(options) {
   const agentPreferences = normalizePreferences(options.preferences);
   const hasExplicitRuntimeReady = typeof options.runtimeReady === 'boolean';
   let effectiveRuntimeReady = hasExplicitRuntimeReady ? options.runtimeReady : false;
-  const webEnabled = options.webEnabled === true;
+  const nativeWeb = options.nativeWeb === true;
+  const webEnabled = !nativeWeb && options.webEnabled === true;
   const usingInjectedModel = typeof options.model === 'function';
   const modelAdapter = usingInjectedModel ? options.model : offlineMockModel;
   const budgetOptions = {
@@ -2065,7 +2066,7 @@ export function createAgent(options) {
   function currentSystemPrompt() {
     return buildSystemPrompt(hasCustomPreferences ? agentPreferences : null, {
       runtimeReady: effectiveRuntimeReady,
-      webEnabled
+      webEnabled, nativeWeb
     });
   }
 
@@ -2087,7 +2088,7 @@ export function createAgent(options) {
     if (hasCustomPreferences) {
       const built = buildContextMessages(indexedHistory, agentPreferences, {
         runtimeReady: effectiveRuntimeReady,
-        webEnabled,
+        webEnabled, nativeWeb,
         currentTurn,
         maxMessages: LIMITS.MAX_MODEL_MESSAGES,
         maxHistoryBytes: LIMITS.MAX_HISTORY_BYTES
