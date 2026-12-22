@@ -277,6 +277,7 @@ public class SettingsActivity extends Activity {
     private void loadConfig() {
         ModelConfigStore.Config c = ModelConfigStore.load(this);
         loadOptions(c.profile);
+        refreshPolicyUi();
         baseUrlInput.setText(c.baseUrl);
         modelInput.setText(c.model);
         maxTokensInput.setText(String.valueOf(c.maxTokens));
@@ -490,6 +491,12 @@ public class SettingsActivity extends Activity {
         card.addView(modeBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        Button webSettings = new Button(this);
+        webSettings.setText("联网权限与搜索服务");
+        webSettings.setTextColor(TEXT);
+        webSettings.setOnClickListener(v -> WebSettingsDialog.show(this, this::refreshPolicyUi));
+        card.addView(webSettings);
+
         policyTimeoutInput = addField(card, "工具超时时间（60–600 秒）",
                 InputType.TYPE_CLASS_NUMBER, false);
         policyModelCallsInput = addField(card, "每回合模型调用上限（1–24）",
@@ -587,7 +594,13 @@ public class SettingsActivity extends Activity {
     private void refreshPolicyUi() {
         ToolPolicy p = PolicyStore.load(this);
         if (policyModeView != null) {
-            policyModeView.setText("当前模式：" + p.mode.label + "（" + p.mode.wire + "）");
+            WebPolicy web = WebTools.state(this, ModelConfigStore.load(this));
+            String mode = web.blocked ? web.reason : !web.enabled ? "关闭"
+                    : web.nativeWeb ? "DeepSeek 原生 · 自动"
+                    : (web.provider == WebPolicy.BRAVE ? "Brave" : "DuckDuckGo")
+                    + (web.mode == WebPolicy.ASK ? " · 逐次询问" : " · 自动");
+            policyModeView.setText("当前模式：" + p.mode.label + "（" + p.mode.wire + "）"
+                    + "\n联网权限 · " + mode);
         }
         if (policyRulesContainer != null) {
             policyRulesContainer.removeAllViews();
@@ -1015,6 +1028,7 @@ public class SettingsActivity extends Activity {
             ModelConfigStore.save(this, baseUrl, model, tokens, enabled,
                     key.isEmpty() ? null : key, confirmKeyReuse);
             ProfileStore.save(this, profile);
+            refreshPolicyUi();
             keyInput.setText("");
             ModelConfigStore.Config c = ModelConfigStore.load(this);
             if (c.hasKey) {

@@ -78,6 +78,9 @@ def main() -> int:
         PROJECT_DIR / "tests" / "approval" / "LinuxApprovalTest.java",
         PROJECT_DIR / "tests" / "host" / "HostLogicTest.java",
         PROJECT_DIR / "tests" / "model" / "ModelClientTest.java",
+        PROJECT_DIR / "tests" / "web07" / "WebPolicyTest.java",
+        PROJECT_DIR / "tests" / "web06" / "WebTest.java",
+        PROJECT_DIR / "tests" / "profiles06" / "ProfileTest.java",
     ]
     classpath = os.pathsep.join(str(p) for p in [android_jar, rhino_jar])
     run(
@@ -96,7 +99,9 @@ def main() -> int:
     run_cp = os.pathsep.join(str(p) for p in [android_jar, rhino_jar, classes_dir])
     java = args.jdk / "bin" / exe("java")
     ok = True
-    for main_class in ("dev.miuin.app.LinuxApprovalTest", "dev.miuin.app.HostLogicTest"):
+    for main_class in ("dev.miuin.app.LinuxApprovalTest", "dev.miuin.app.HostLogicTest",
+                       "dev.miuin.app.WebPolicyTest", "dev.miuin.app.WebTest",
+                       "dev.miuin.app.ProfileTest"):
         proc = run([java, "-cp", run_cp, main_class], label=main_class, cwd=work_dir, check=False)
         sys.stdout.write(proc.stdout or "")
         if proc.stderr:

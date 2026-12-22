@@ -809,9 +809,22 @@ public class MainActivity extends Activity {
             return tools != null && tools.enabled();
         }
 
+        @JavascriptInterface public String webState() {
+            WebTools tools = webTools;
+            return tools == null ? "{}" : tools.state().json();
+        }
+
+        @JavascriptInterface public void toggleWeb() {
+            mainHandler.post(() -> {
+                if (webTools != null && activeModelId == null && new AndroidToolHost().isForegroundForNewApproval()) {
+                    webTools.toggle();
+                }
+            });
+        }
+
         @JavascriptInterface public void openWebSettings() {
             mainHandler.post(() -> {
-                if (webTools != null && new AndroidToolHost().isForegroundForNewApproval()) {
+                if (webTools != null && activeModelId == null && new AndroidToolHost().isForegroundForNewApproval()) {
                     webTools.settings();
                 }
             });
@@ -1218,7 +1231,9 @@ public class MainActivity extends Activity {
                                     deliverModelError(id, "读取已保存的 API Key 失败，请在设置中重新保存。");
                                     return;
                                 }
-                                ModelClient.Config mc = ModelConfigStore.clientConfig(cfg);
+                                boolean nativeWeb = summary == null && WebTools.state(MainActivity.this, cfg).nativeWeb;
+                                ModelClient.Config mc = new ModelClient.Config(
+                                        cfg.baseUrl, cfg.model, cfg.maxTokens, cfg.profile, nativeWeb);
                                 ModelClient client = new ModelClient();
                                 ModelClient.Response resp = client.request(
                                         mc, requestJson, apiKey,

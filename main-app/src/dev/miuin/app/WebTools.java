@@ -34,7 +34,7 @@ final class WebTools {
         settings=activity.getSharedPreferences("web06",0);
     }
     boolean enabled() {
-        return settings.getInt("mode",1)!=0 && PolicyStore.load(host).mode!=ToolPolicy.Mode.DISABLED;
+        return state().enabled;
     }
     void cancel(String id) {
         if (id==null || !id.equals(currentId)) return;
@@ -53,65 +53,52 @@ final class WebTools {
         currentId=null; current=null; approval=null;
         cb.error(id,message);
     }
-    private static Set<String> domains(String input) throws WebException {
+    static Set<String> domains(String input) throws WebException {
         Set<String> hosts=new TreeSet<>();
         for(String s:input.split("[,，\\s]+")) if(!s.isEmpty()) hosts.add(WebUrl.parseHostInput(s));
         return hosts;
     }
-    private EditText entry(LinearLayout l, String hint,String text) {
-        EditText e=new EditText(host); e.setHint(hint); e.setText(text);
-        e.setTextSize(15); l.addView(e); return e;
-    }
-    private Spinner select(LinearLayout l,String[] names, int selected) {
-        Spinner s=new Spinner(host);
-        s.setAdapter(new ArrayAdapter<>(host,android.R.layout.simple_spinner_dropdown_item,names));
-        s.setSelection(selected);
-        l.addView(s);
-        return s;
-    }
     void settings() {
-        if (current!=null || closed) return;
-        ScrollView scroll=new ScrollView(host);
-        LinearLayout l=new LinearLayout(host); l.setOrientation(LinearLayout.VERTICAL);
-        l.setPadding(44,20,44,24); scroll.addView(l);
-        Spinner mode=select(l,new String[]{"关闭联网","逐次询问","自动联网（包括发送搜索词）"},settings.getInt("mode",1));
-        Spinner provider=select(l,new String[]{"DuckDuckGo 网页搜索 · 免密钥","Brave Search API · 自备密钥"},settings.getInt("provider",0));
-        TextView tips=new TextView(host);
-        tips.setText("搜索词会发给所选服务，网页内容可能传给模型。免密钥搜索可能受限，不自动切换服务。下载仅支持 64 KiB 内的 UTF-8 文本，每次确认。仅允许 HTTPS，不跟随跳转。");
-        l.addView(tips);
-        EditText key=entry(l,settings.getBoolean("saved",false)?"已保存 Brave 密钥，留空保留":"Brave Search API Key","");
-        key.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        key.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO);
-        CheckBox clear=new CheckBox(host);clear.setText("清除已保存的搜索密钥");l.addView(clear);
-        TextView rules=new TextView(host);
-        rules.setText("每行一个完整域名。拒绝优先。信任列表在询问模式下免确认，自动模式允许所有未拒绝的公网域名。");
-        l.addView(rules);
-        EditText allow=entry(l,"信任域名",settings.getString("allow",""));
-        EditText deny=entry(l,"拒绝域名",settings.getString("deny",""));
-        AlertDialog dialog=new AlertDialog.Builder(host).setTitle("联网与搜索").setView(scroll)
-                .setPositiveButton("保存",null).setNegativeButton("取消",null).create();
-        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        dialog.show();
-        dialog.getButton(-1).setFilterTouchesWhenObscured(true);
-        dialog.getButton(-1).setOnClickListener(v -> {
-            try {
-                String a=android.text.TextUtils.join("\n",domains(allow.getText().toString()));
-                String d=android.text.TextUtils.join("\n",domains(deny.getText().toString()));
-                String secret=key.getText().toString().trim();
-                if (clear.isChecked()) secret="";
-                if (!secret.isEmpty() && !secret.matches("[!-~]{1,512}")) throw new WebException("密钥格式无效。");
-                android.content.SharedPreferences.Editor edit=settings.edit();
-                if (!secret.isEmpty() || clear.isChecked()) {
-                    HistoryStore.SEARCH.write(host,MiniJson.stringify(Collections.singletonMap("key",secret)));
-                    edit.putBoolean("saved",!secret.isEmpty());
-                }
-                edit.putInt("mode",mode.getSelectedItemPosition()).putInt("provider",provider.getSelectedItemPosition())
-                        .putString("allow",a).putString("deny",d).apply();
-                cachedUrl=null;cachedResult=null;
-                dialog.dismiss();
-                ((MainActivity)host).evaluateWebSettingsChange();
-            } catch(Exception e) { Toast.makeText(host,"无法保存，请检查域名和密钥。",Toast.LENGTH_LONG).show(); }
+        if (current == null && !closed) WebSettingsDialog.show(host, () -> {
+            pause();
+            ((MainActivity)host).evaluateWebSettingsChange();
         });
+    }
+
+    static WebPolicy state(Activity host, ModelConfigStore.Config cfg) {
+        android.content.SharedPreferences prefs=host.getSharedPreferences("web06",0);
+        return new WebPolicy(prefs.getInt("mode",1),prefs.getInt("provider",0),
+                PolicyStore.load(host).mode==ToolPolicy.Mode.DISABLED,
+                !prefs.getString("deny","").isEmpty(), cfg.enabled && cfg.hasKey, cfg.baseUrl, cfg.model);
+    }
+
+    WebPolicy state() { return state(host, ModelConfigStore.load(host)); }
+
+    void toggle() {
+        if (closed || current != null) return;
+        WebPolicy previous = state();
+        if (previous.mode != WebPolicy.OFF) {
+            settings.edit().putInt("previousMode",previous.mode).putInt("mode",WebPolicy.OFF).apply();
+            pause();
+        } else if (!previous.blocked) {
+            int restore = settings.getInt("previousMode",WebPolicy.ASK);
+            if (restore == WebPolicy.AUTO || previous.provider == WebPolicy.DEEPSEEK) {
+                AlertDialog d = new AlertDialog.Builder(host)
+                        .setTitle("恢复自动联网？")
+                        .setMessage(previous.provider == WebPolicy.DEEPSEEK
+                                ? "DeepSeek 将自行搜索和阅读链接，无法逐次确认。可能产生额外模型用量。"
+                                : "客户端会按已保存的规则联网，可能向搜索服务发送查询内容。")
+                        .setPositiveButton("开启",(dialog,which)->{
+                            if (closed || host.isFinishing()) return;
+                            settings.edit().putInt("mode",WebPolicy.AUTO).apply();
+                            ((MainActivity)host).evaluateWebSettingsChange();
+                        }).setNegativeButton("取消",null).show();
+                d.getButton(-1).setFilterTouchesWhenObscured(true);
+                return;
+            }
+            settings.edit().putInt("mode",WebPolicy.ASK).apply();
+        } else Toast.makeText(host,previous.reason,Toast.LENGTH_LONG).show();
+        ((MainActivity)host).evaluateWebSettingsChange();
     }
     private String string(Map<String,Object> args,String key) throws WebException {
         Object v=args.get(key);
@@ -126,11 +113,12 @@ final class WebTools {
         boolean search="web_search".equals(tool), download="download_file".equals(tool);
         try {
             ToolPolicy policy=PolicyStore.load(host);
-            if (!enabled() || (download && (policy.mode==ToolPolicy.Mode.READONLY
+            WebPolicy route = state();
+            if (!route.enabled || route.nativeWeb || (download && (policy.mode==ToolPolicy.Mode.READONLY
                     || policy.ruleFor("write_file")==ToolPolicy.Rule.BLOCK)))
                 throw new WebException("当前权限不允许此联网操作。");
             Map<String,Object> args=MiniJson.parseObject(json);
-            boolean brave=search && settings.getInt("provider",0)==1;
+            boolean brave=search && route.provider==WebPolicy.BRAVE;
             String q=search?string(args,"query"):"";
             if (q.length()>256) throw new WebException("搜索词过长。");
             String path=download?string(args,"path"):"";
