@@ -243,8 +243,11 @@ const assistantEls = {
   contextMeterLabel: $('#contextMeterLabel'),
   webIndicatorBtn: $('#webIndicatorBtn'),
   webIndicatorLabel: $('#webIndicatorLabel'),
+  policyWebSummary: $('#policyWebSummary'),
+  policyWebSettingsBtn: $('#policyWebSettingsBtn'),
   toolsWebStatePill: $('#toolsWebStatePill'),
   toolsWebDesc: $('#toolsWebDesc'),
+  toolsWebToggleBtn: $('#toolsWebToggleBtn'),
   toolsWebSettingsBtn: $('#toolsWebSettingsBtn'),
   tabSettings: $('#assistantTabSettings'),
   tabContext: $('#assistantTabContext'),
@@ -341,7 +344,7 @@ const preferencesController = createPreferencesController({
     renderActiveSessionThread();
     if (assistantView) assistantView.render();
   },
-  onWebEnabledChanged: () => {
+  onWebStateChanged: () => {
     if (chatController) chatController.recreateAgent();
     if (assistantView) assistantView.render();
   },
@@ -353,7 +356,9 @@ chatController = createChatController({
   getEffectivePreferences: (sessionId) =>
     preferencesController.getEffective(sessionId, { useDraft: false }),
   getRuntimeReady: () => computeRuntimeReady(),
-  getWebEnabled: () => Boolean(preferencesController.getState().webEnabled),
+  getWebState: () => preferencesController.getState().webState,
+  getWebEnabled: () => preferencesController.getWebRoute().webEnabled,
+  getNativeWeb: () => preferencesController.getWebRoute().nativeWeb,
 });
 const workspaceController = createWorkspaceController({
   client: toolsController.client,
@@ -567,6 +572,7 @@ function setChatBusy(busy, kind = '') {
           ? '停止读取文件'
           : '停止生成'
   );
+  if (assistantView) assistantView.render();
 }
 
 // ==================== Portrait Controls & Legacy Compatibility ====================
@@ -760,13 +766,19 @@ function handleReasoningEvent(ev) {
 }
 
 function handleSourcesEvent(ev) {
-  if (!ev || ev.turnId !== activeTurnId || !Array.isArray(ev.sources) || ev.sources.length === 0) {
+  if (!ev || ev.turnId !== activeTurnId) return;
+  const hasSources = Array.isArray(ev.sources) && ev.sources.length > 0;
+  const hasServerWeb = Boolean(ev.serverWeb && typeof ev.serverWeb === 'object');
+  if (!hasSources && !hasServerWeb) {
     return;
   }
   if (activeSourcesView && activeSourcesView.node && activeSourcesView.node.parentNode) {
     activeSourcesView.node.parentNode.removeChild(activeSourcesView.node);
   }
-  const node = buildSourcesStrip(ev.sources, { onOpenSource: handleOpenSource });
+  const node = buildSourcesStrip(ev.sources, {
+    onOpenSource: handleOpenSource,
+    serverWeb: ev.serverWeb || null,
+  });
   if (node) {
     activeSourcesView = { turnId: ev.turnId, node };
     chatThread.append(node);
@@ -871,12 +883,14 @@ function handleTurnEnd(ev) {
       }
       const hasReasoning = typeof ev.reasoning === 'string' && ev.reasoning.trim().length > 0;
       const hasSources = Array.isArray(ev.sources) && ev.sources.length > 0;
-      if (ev.result.artifact || toolSnapshot || hasReasoning || hasSources) {
+      const hasServerWeb = Boolean(ev.serverWeb && typeof ev.serverWeb === 'object');
+      if (ev.result.artifact || toolSnapshot || hasReasoning || hasSources || hasServerWeb) {
         metaMap.set(ev.assistantIdx, {
           artifact: ev.result.artifact || null,
           toolEntries: toolSnapshot,
           reasoning: hasReasoning ? ev.reasoning : '',
           sources: hasSources ? ev.sources : null,
+          serverWeb: hasServerWeb ? ev.serverWeb : null,
         });
       }
     }
@@ -1030,6 +1044,7 @@ function renderActiveSessionThread() {
       toolEntries: meta ? meta.toolEntries : null,
       reasoning: meta ? meta.reasoning : '',
       sources: meta ? meta.sources : null,
+      serverWeb: meta ? meta.serverWeb : null,
       isPinned: pinnedSet.has(i),
       isExcluded: excludedSet.has(i),
       isLinuxOutput: isLinuxOut,
@@ -1574,7 +1589,9 @@ function openToolsSheet(tabName = 'general') {
   updateFileUI();
   updateModelUI();
   updateRuntimeUI();
+  preferencesController.refreshWebState();
   renderToolsPolicy(policyEls, toolsController.getState());
+  if (assistantView) assistantView.render();
   toolsSheet.hidden = false;
   toolsBtn.setAttribute('aria-expanded', 'true');
   closeToolsBtn.focus();
@@ -1586,7 +1603,7 @@ function closeToolsSheet() {
 }
 
 function openAssistantSheet(tab = 'settings') {
-  preferencesController.refreshWebEnabled();
+  preferencesController.refreshWebState();
   if (assistantView) {
     assistantView.switchTab(tab);
     assistantView.render();
@@ -1601,6 +1618,17 @@ function closeAssistantSheet() {
   assistantSheet.hidden = true;
   if (assistantEls.assistantBtn) assistantEls.assistantBtn.setAttribute('aria-expanded', 'false');
   if (assistantEls.contextMeterBtn) assistantEls.contextMeterBtn.setAttribute('aria-expanded', 'false');
+}
+
+function handleToggleWeb() {
+  if (chatBusy || (chatController && chatController.getState().busy)) {
+    showNotice('回复进行中，暂不可切换联网状态。', 'warn', 3000);
+    return;
+  }
+  const res = preferencesController.toggleWeb();
+  if (!res || !res.ok) {
+    showNotice((res && res.error) || '无法切换联网状态。', 'error', 4000);
+  }
 }
 
 function handleOpenWebSettings() {
@@ -1654,6 +1682,7 @@ assistantView = createAssistantView({
   getActiveSession,
   getRuntimeReady: () => computeRuntimeReady(),
   isModelOnline: () => Boolean(modelState.ready && isModelBridgeAvailable()),
+  isChatBusy: () => chatBusy,
   onOpenSheet: (tab) => openAssistantSheet(tab),
   onCloseSheet: closeAssistantSheet,
   onCopyText: handleCopyText,
@@ -1678,6 +1707,7 @@ assistantView = createAssistantView({
       },
     });
   },
+  onToggleWeb: handleToggleWeb,
   onOpenWebSettings: handleOpenWebSettings,
   onNotice: (text, tone) => showNotice(text, tone || '', 3400),
 });
@@ -2113,7 +2143,7 @@ document.addEventListener('visibilitychange', () => {
     refreshRuntimeStatus();
     refreshModelStatus();
     toolsController.refreshPolicy();
-    preferencesController.refreshWebEnabled();
+    preferencesController.refreshWebState();
   }
 });
 window.addEventListener('pagehide', handleBackgroundHidden);
@@ -2122,7 +2152,7 @@ window.onMiuinHostResume = () => {
   refreshModelStatus();
   refreshRuntimeStatus();
   toolsController.refreshPolicy();
-  preferencesController.refreshWebEnabled();
+  preferencesController.refreshWebState();
   if (assistantView) assistantView.render();
 };
 
@@ -2132,7 +2162,7 @@ window.onMiuinHostNotice = (ev) => {
   }
   refreshRuntimeStatus();
   toolsController.refreshPolicy();
-  preferencesController.refreshWebEnabled();
+  preferencesController.refreshWebState();
 };
 
 // ==================== Initial Bootstrap ====================

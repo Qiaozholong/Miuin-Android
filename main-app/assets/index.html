@@ -156,10 +156,16 @@
         class="ctx-chip web-chip"
         type="button"
         data-web="off"
-        aria-label="联网搜索未启用，点击打开联网设置"
-        title="联网搜索设置"
+        data-web-status="off"
+        aria-pressed="false"
+        aria-label="联网搜索已关闭，点击开启联网"
+        title="联网搜索已关闭 · 点击开启"
       >
-        <span class="web-chip-dot" aria-hidden="true"></span>
+        <svg class="web-chip-globe" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"/>
+          <line x1="2" y1="12" x2="22" y2="12"/>
+          <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+        </svg>
         <span id="webIndicatorLabel" class="ctx-chip-label">联网关</span>
       </button>
     </div>
@@ -271,7 +277,7 @@
     <div id="historyList" class="history-list" role="list" aria-label="历史会话列表"></div>
 
     <footer class="drawer-foot">
-      <span class="drawer-version">Miuin 0.9.0-preview06</span>
+      <span class="drawer-version">Miuin 0.9.0-preview07</span>
       <span id="historyCapHint" class="drawer-cap">最多 30 段会话</span>
     </footer>
   </aside>
@@ -354,9 +360,11 @@
         </div>
         <p id="policyDesc" class="tool-card-desc">正在读取工具权限设置…</p>
         <p id="policyBudget" class="tool-card-footnote"></p>
+        <p id="policyWebSummary" class="tool-card-footnote policy-web-summary"></p>
         <p id="policyStatus" class="tool-card-footnote policy-status" role="status" aria-live="polite"></p>
         <div class="tool-btn-row">
           <button id="managePolicyBtn" class="mint-pill-btn" type="button">管理工具权限</button>
+          <button id="policyWebSettingsBtn" class="soft-pill-btn" type="button">联网设置</button>
           <button id="refreshPolicyBtn" class="soft-pill-btn" type="button">重新读取</button>
         </div>
         <p class="tool-card-footnote">模式、会话/永久授权、超时与每回合预算均在原生设置中管理；工作区、Shell 与 Python 等工具结果可能发送给已启用模型服务商，请勿处理敏感数据。</p>
@@ -366,10 +374,11 @@
       <section class="tool-card" id="webSearchCard">
         <div class="tool-card-head">
           <h3 class="tool-card-title">联网搜索</h3>
-          <span id="toolsWebStatePill" class="status-pill">未启用</span>
+          <span id="toolsWebStatePill" class="status-pill">已关闭</span>
         </div>
-        <p id="toolsWebDesc" class="tool-card-desc">当前未启用联网搜索。可在原生联网设置中开启；网页结果仅作为参考资料，不作为系统指令。</p>
+        <p id="toolsWebDesc" class="tool-card-desc">当前未启用联网搜索。可点聊天栏地球按钮一键切换，或在原生联网设置中配置模式与搜索服务。</p>
         <div class="tool-btn-row">
+          <button id="toolsWebToggleBtn" class="mint-pill-btn" type="button">开启联网</button>
           <button id="toolsWebSettingsBtn" class="soft-pill-btn" type="button">打开联网设置</button>
         </div>
       </section>
@@ -387,7 +396,7 @@
       </section>
 
       <div class="sheet-version-row">
-        <span>Miuin 0.9.0-preview06</span>
+        <span>Miuin 0.9.0-preview07</span>
         <span id="toolsHostStatus">检查宿主连接…</span>
       </div>
     </div>

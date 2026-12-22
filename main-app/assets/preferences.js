@@ -65,9 +65,48 @@ export function effectivePreferences(p, id) {
     contextWindow:v.contextWindow ?? 32768, autoCompact:v.autoCompact !== false,
     ...session(validId(id) && own(v.sessions ?? {}, id) ? v.sessions[id] : {})};
 }
+const WEB_MODES = new Set(['off', 'ask', 'auto']);
+const WEB_PROVIDERS = new Set(['duckduckgo', 'brave', 'deepseek']);
 export function openWebSettings() { globalThis.window?.MiuinHost?.openWebSettings?.(); }
 export function webEnabled() {
   try { return globalThis.window?.MiuinHost?.webEnabled?.() === true; } catch { return false; }
+}
+export function webState() {
+  try {
+    const host = globalThis.window?.MiuinHost;
+    if (host && typeof host.webState === 'function') {
+      const raw = host.webState();
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (object(parsed)) {
+        const enabled = parsed.enabled === true;
+        const nativeWeb = parsed.nativeWeb === true;
+        const blocked = parsed.blocked === true;
+        const mode = WEB_MODES.has(parsed.mode) ? parsed.mode : (enabled ? 'ask' : 'off');
+        const provider = WEB_PROVIDERS.has(parsed.provider)
+          ? parsed.provider
+          : (nativeWeb ? 'deepseek' : 'duckduckgo');
+        const reason = typeof parsed.reason === 'string'
+          ? parsed.reason.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 240)
+          : '';
+        return { enabled, mode, nativeWeb, blocked, provider, reason };
+      }
+    }
+  } catch { /* Fall back to legacy webEnabled() below. */ }
+  const enabled = webEnabled();
+  return {
+    enabled,
+    mode: enabled ? 'ask' : 'off',
+    nativeWeb: false,
+    blocked: false,
+    provider: 'duckduckgo',
+    reason: '',
+  };
+}
+export function toggleWeb() {
+  const host = globalThis.window?.MiuinHost;
+  if (!host || typeof host.toggleWeb !== 'function') return false;
+  host.toggleWeb();
+  return true;
 }
 export function openSource(url) {
   try {

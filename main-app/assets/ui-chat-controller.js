@@ -21,7 +21,7 @@ import {
   extractCompletedPairs,
   buildPersistableStore,
 } from './ui-session-model.js';
-import { sanitizeSources } from './ui-preview06-adapters.js';
+import { sanitizeSources, sanitizeServerWeb, webRouteFlags } from './ui-preview06-adapters.js';
 
 const LOCAL_COMMAND_RE = /^\/(linux|python|files)(?=\s|$)/i;
 
@@ -62,8 +62,12 @@ export function createChatController(options = {}) {
     typeof options.getEffectivePreferences === 'function' ? options.getEffectivePreferences : null;
   const getRuntimeReady =
     typeof options.getRuntimeReady === 'function' ? options.getRuntimeReady : () => false;
+  const getWebState =
+    typeof options.getWebState === 'function' ? options.getWebState : null;
   const getWebEnabled =
     typeof options.getWebEnabled === 'function' ? options.getWebEnabled : () => false;
+  const getNativeWeb =
+    typeof options.getNativeWeb === 'function' ? options.getNativeWeb : () => false;
   const agentFactory =
     typeof options.agentFactory === 'function' ? options.agentFactory : createAgent;
   const askModelFn =
@@ -123,6 +127,7 @@ export function createChatController(options = {}) {
   let activeStream = null; // { epoch, turnSeq, text }
   let activeReasoning = null; // { epoch, turnSeq, text }
   let activeSources = null; // { epoch, turnSeq, list }
+  let activeServerWeb = null; // { epoch, turnSeq, counts }
 
   let modelState = normalizeModelStatus(null);
   let hasInitializedModelStatus = false;
@@ -202,6 +207,22 @@ export function createChatController(options = {}) {
     emit({ type: 'reasoning', turnId: activeReasoning.turnSeq, text: activeReasoning.text });
   }
 
+  function emitSourcesUpdate() {
+    const list =
+      activeSources && activeSources.epoch === chatEpoch && activeSources.turnSeq === activeTurnSeq
+        ? activeSources.list.slice()
+        : [];
+    const serverWeb =
+      activeServerWeb &&
+      activeServerWeb.epoch === chatEpoch &&
+      activeServerWeb.turnSeq === activeTurnSeq &&
+      activeServerWeb.counts
+        ? { ...activeServerWeb.counts }
+        : null;
+    if (list.length === 0 && !serverWeb) return;
+    emit({ type: 'sources', turnId: activeTurnSeq, sources: list, serverWeb });
+  }
+
   function handleSourcesEvent(boundEpoch, rawSources) {
     if (boundEpoch !== chatEpoch) return;
     if (!activeSources || activeSources.epoch !== boundEpoch || activeSources.turnSeq !== activeTurnSeq) {
@@ -211,7 +232,27 @@ export function createChatController(options = {}) {
     if (clean.length === 0) return;
     const merged = sanitizeSources([...activeSources.list, ...clean]);
     activeSources.list = merged;
-    emit({ type: 'sources', turnId: activeTurnSeq, sources: merged.slice() });
+    emitSourcesUpdate();
+  }
+
+  function handleServerWebEvent(boundEpoch, rawServerWeb) {
+    if (boundEpoch !== chatEpoch) return;
+    if (
+      !activeServerWeb ||
+      activeServerWeb.epoch !== boundEpoch ||
+      activeServerWeb.turnSeq !== activeTurnSeq
+    ) {
+      return;
+    }
+    const clean = sanitizeServerWeb(rawServerWeb);
+    if (!clean) return;
+    const prev = activeServerWeb.counts || { search: 0, fetch: 0, failed: 0 };
+    activeServerWeb.counts = {
+      search: prev.search + clean.search,
+      fetch: prev.fetch + clean.fetch,
+      failed: prev.failed + clean.failed,
+    };
+    emitSourcesUpdate();
   }
 
   function createNativeModelAdapter(boundEpoch) {
@@ -274,6 +315,19 @@ export function createChatController(options = {}) {
         boundEpoch === chatEpoch &&
         boundTurn === activeTurnSeq &&
         response &&
+        typeof response === 'object'
+      ) {
+        if (Array.isArray(response.sources) && response.sources.length > 0) {
+          handleSourcesEvent(boundEpoch, response.sources);
+        }
+        if (response.serverWeb && typeof response.serverWeb === 'object') {
+          handleServerWebEvent(boundEpoch, response.serverWeb);
+        }
+      }
+      if (
+        boundEpoch === chatEpoch &&
+        boundTurn === activeTurnSeq &&
+        response &&
         Array.isArray(response.toolCalls) &&
         response.toolCalls.length > 0
       ) {
@@ -299,9 +353,22 @@ export function createChatController(options = {}) {
     }
   }
 
+  function resolveWebRoute() {
+    if (getWebState) {
+      try {
+        return webRouteFlags(getWebState());
+      } catch (_) {
+        return { webEnabled: false, nativeWeb: false };
+      }
+    }
+    const nativeWeb = Boolean(getNativeWeb());
+    const webEnabled = Boolean(getWebEnabled()) && !nativeWeb;
+    return { webEnabled, nativeWeb };
+  }
+
   /**
    * Constructs a fresh agent hydrated strictly from completed visible plain pairs
-   * and current session-scoped preferences / runtimeReady / webEnabled flags.
+   * and current session-scoped preferences / runtimeReady / webEnabled / nativeWeb flags.
    */
   function rebuildAgentForSession(session) {
     agentEpoch += 1;
@@ -310,7 +377,7 @@ export function createChatController(options = {}) {
     const pairs = session ? extractCompletedPairs(session.messages) : [];
     const useModel = Boolean(modelState.ready && hasModelBridge());
     const runtimeReady = Boolean(getRuntimeReady());
-    const webEnabled = Boolean(getWebEnabled());
+    const { webEnabled, nativeWeb } = resolveWebRoute();
     const preferences = readEffectivePrefs(session ? session.id : '');
 
     const opts = {
@@ -321,6 +388,7 @@ export function createChatController(options = {}) {
       onSources: (sources) => handleSourcesEvent(boundEpoch, sources),
       runtimeReady,
       webEnabled,
+      nativeWeb,
     };
     if (preferences) {
       opts.preferences = preferences;
@@ -336,6 +404,7 @@ export function createChatController(options = {}) {
     agent.__epoch = boundEpoch;
     agent.__runtimeReady = runtimeReady;
     agent.__webEnabled = webEnabled;
+    agent.__nativeWeb = nativeWeb;
     publish();
     emit({
       type: 'agent-rebuilt',
@@ -343,6 +412,7 @@ export function createChatController(options = {}) {
       agentEpoch,
       runtimeReady,
       webEnabled,
+      nativeWeb,
     });
   }
 
@@ -403,6 +473,7 @@ export function createChatController(options = {}) {
       activeStream = null;
       activeReasoning = null;
       activeSources = null;
+      activeServerWeb = null;
       chatBusy = false;
       chatBusyKind = '';
       cancelAll();
@@ -646,6 +717,7 @@ export function createChatController(options = {}) {
     activeStream = { epoch: reqEpoch, turnSeq: reqTurn, text: '' };
     activeReasoning = { epoch: reqEpoch, turnSeq: reqTurn, text: '' };
     activeSources = { epoch: reqEpoch, turnSeq: reqTurn, list: [] };
+    activeServerWeb = { epoch: reqEpoch, turnSeq: reqTurn, counts: null };
     publish();
     emit({ type: 'busy', busy: true, kind: busyKind });
     emit({
@@ -719,6 +791,13 @@ export function createChatController(options = {}) {
           activeSources && activeSources.epoch === reqEpoch && activeSources.turnSeq === reqTurn
             ? activeSources.list.slice()
             : [];
+        const turnServerWeb =
+          activeServerWeb &&
+          activeServerWeb.epoch === reqEpoch &&
+          activeServerWeb.turnSeq === reqTurn &&
+          activeServerWeb.counts
+            ? { ...activeServerWeb.counts }
+            : null;
 
         persistHistory();
         emit({
@@ -738,6 +817,7 @@ export function createChatController(options = {}) {
           localKind,
           reasoning: turnReasoning,
           sources: turnSources,
+          serverWeb: turnServerWeb,
         });
         publish();
         return { status: 'ok' };
@@ -768,6 +848,9 @@ export function createChatController(options = {}) {
         }
         if (activeSources && activeSources.turnSeq === reqTurn) {
           activeSources = null;
+        }
+        if (activeServerWeb && activeServerWeb.turnSeq === reqTurn) {
+          activeServerWeb = null;
         }
         if (!succeeded) {
           emit({

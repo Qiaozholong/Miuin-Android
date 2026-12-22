@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import * as prefs from '../../assets/preferences.js';
 import {askModel} from '../../assets/bridge.js';
-let data = '{', saves = 0, source, summaryCalls = 0;
+let data = '{', saves = 0, source, summaryCalls = 0, toggleCalls = 0, rawWebState = null;
 function done(id, value) { window.onMiuinResult(id, {ok:true, value}); }
 const host = {
   preferencesLoad(id) { done(id,data); },
   preferencesSave(id,json) { saves++; data=json; done(id,true); },
   webEnabled() { return true; },
+  webState() { return rawWebState; },
+  toggleWeb() { toggleCalls++; },
   openSource(url) { source=url; },
   summaryAsk(id, raw) {
     summaryCalls++;
@@ -48,6 +50,56 @@ assert.equal(source,undefined);
 prefs.openSource('https://example.org/');
 assert.equal(source, 'https://example.org/');
 assert.equal(prefs.webEnabled(), true);
+// Fallback when webState returns null/invalid JSON derives from webEnabled()
+assert.deepEqual(prefs.webState(), {
+  enabled: true,
+  mode: 'ask',
+  nativeWeb: false,
+  blocked: false,
+  provider: 'duckduckgo',
+  reason: '',
+});
+rawWebState = '{invalid';
+assert.equal(prefs.webState().enabled, true);
+assert.equal(prefs.webState().mode, 'ask');
+rawWebState = JSON.stringify({
+  enabled: true,
+  mode: 'auto',
+  nativeWeb: true,
+  blocked: false,
+  provider: 'deepseek',
+  reason: 'DeepSeek Flash 原生联网',
+});
+assert.deepEqual(prefs.webState(), {
+  enabled: true,
+  mode: 'auto',
+  nativeWeb: true,
+  blocked: false,
+  provider: 'deepseek',
+  reason: 'DeepSeek Flash 原生联网',
+});
+rawWebState = JSON.stringify({
+  enabled: false,
+  mode: 'off',
+  nativeWeb: false,
+  blocked: true,
+  provider: 'brave',
+  reason: '缺少 Brave 密钥\n请配置',
+});
+assert.deepEqual(prefs.webState(), {
+  enabled: false,
+  mode: 'off',
+  nativeWeb: false,
+  blocked: true,
+  provider: 'brave',
+  reason: '缺少 Brave 密钥 请配置',
+});
+assert.equal(prefs.toggleWeb(), true);
+assert.equal(toggleCalls, 1);
+const origToggle = host.toggleWeb;
+delete host.toggleWeb;
+assert.equal(prefs.toggleWeb(), false);
+host.toggleWeb = origToggle;
 const history = [{role:'tool',content:'tool'},{role:'user',content:'合成资料'}];
 await assert.rejects(prefs.requestSummary(history),/取消/);
 assert.equal(summaryCalls,1);

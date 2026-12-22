@@ -37,6 +37,11 @@ import {
   serializePresetsJson,
   parsePresetsJson,
   sanitizeSources,
+  normalizeWebState,
+  webRouteFlags,
+  describeWebState,
+  sanitizeServerWeb,
+  formatServerWebSummary,
   fallbackEffectivePreferences,
   fallbackBuildSystemPrompt,
   fallbackSummarizeHistory,
@@ -725,4 +730,184 @@ await test('preview06 chat controller: agent options, recreate on change, onReas
   assert.equal(turnEnd.sources[0].url, 'https://verified.example/ref');
 });
 
-console.log(`\nALL PASSED: ${passed.length} preview05/preview06 controller/domain test groups.`);
+await test('preview07 webState normalization, route flags, Chinese descriptions & serverWeb formatting', () => {
+  const off = normalizeWebState(JSON.stringify({
+    enabled: false, mode: 'off', nativeWeb: false, blocked: false, provider: 'duckduckgo', reason: '',
+  }));
+  assert.deepEqual(webRouteFlags(off), { webEnabled: false, nativeWeb: false });
+  assert.equal(describeWebState(off).status, 'off');
+  assert.equal(describeWebState(off).chipLabel, '联网关');
+
+  const ask = normalizeWebState(JSON.stringify({
+    enabled: true, mode: 'ask', nativeWeb: false, blocked: false, provider: 'duckduckgo', reason: '',
+  }));
+  assert.deepEqual(webRouteFlags(ask), { webEnabled: true, nativeWeb: false });
+  assert.equal(describeWebState(ask).status, 'ask');
+  assert.equal(describeWebState(ask).chipLabel, '联网·询问');
+
+  const auto = normalizeWebState(JSON.stringify({
+    enabled: true, mode: 'auto', nativeWeb: false, blocked: false, provider: 'brave', reason: '',
+  }));
+  assert.deepEqual(webRouteFlags(auto), { webEnabled: true, nativeWeb: false });
+  assert.equal(describeWebState(auto).status, 'auto');
+  assert.equal(describeWebState(auto).chipLabel, '联网·自动');
+  assert.ok(describeWebState(auto).policySummary.includes('Brave Search'));
+
+  const deepseek = normalizeWebState(JSON.stringify({
+    enabled: true, mode: 'auto', nativeWeb: true, blocked: false, provider: 'deepseek', reason: '',
+  }));
+  assert.deepEqual(webRouteFlags(deepseek), { webEnabled: false, nativeWeb: true });
+  assert.equal(describeWebState(deepseek).status, 'deepseek');
+  assert.equal(describeWebState(deepseek).chipLabel, 'DeepSeek 原生');
+
+  const blocked = normalizeWebState(JSON.stringify({
+    enabled: false, mode: 'ask', nativeWeb: false, blocked: true, provider: 'deepseek', reason: '仅支持 deepseek-flash',
+  }));
+  assert.deepEqual(webRouteFlags(blocked), { webEnabled: false, nativeWeb: false });
+  assert.equal(describeWebState(blocked).status, 'blocked');
+  assert.equal(describeWebState(blocked).chipLabel, '联网受限');
+  assert.ok(describeWebState(blocked).desc.includes('仅支持 deepseek-flash'));
+
+  assert.equal(sanitizeServerWeb({ search: 0, fetch: 0, failed: 0 }), null);
+  assert.deepEqual(sanitizeServerWeb({ search: 2.9, fetch: 1, failed: -1 }), { search: 2, fetch: 1, failed: 0 });
+  assert.equal(formatServerWebSummary({ search: 2, fetch: 1, failed: 0 }), '搜索 2 次、阅读 1 页');
+  assert.equal(formatServerWebSummary({ search: 1, fetch: 0, failed: 1 }), '搜索 1 次、失败 1 次');
+});
+
+await test('preview07 preferences & chat controllers: route rebuild preserves conversation + response.sources & serverWeb', async () => {
+  let currentWebState = {
+    enabled: false,
+    mode: 'off',
+    nativeWeb: false,
+    blocked: false,
+    provider: 'duckduckgo',
+    reason: '',
+  };
+  let toggleCalls = 0;
+  let routeChanges = 0;
+
+  const prefsCtrl = createPreferencesController({
+    prefsApi: {
+      async loadPreferences() {
+        return { globalPrompt: '', presets: [], activePresetId: '', contextWindow: 8192, autoCompact: false, sessions: {} };
+      },
+      async savePreferences() {
+        return true;
+      },
+      effectivePreferences: fallbackEffectivePreferences,
+      openWebSettings() {},
+      openSource() {},
+      webEnabled() {
+        return Boolean(currentWebState.enabled && !currentWebState.blocked);
+      },
+      webState() {
+        return JSON.stringify(currentWebState);
+      },
+      toggleWeb() {
+        toggleCalls += 1;
+        return true;
+      },
+      async requestSummary() {
+        return '摘要';
+      },
+    },
+    contextApi: {
+      buildSystemPrompt: fallbackBuildSystemPrompt,
+      estimateTokens: fallbackEstimateTokens,
+      summarizeHistory: fallbackSummarizeHistory,
+      previewContext: fallbackPreviewContext,
+    },
+    onWebStateChanged() {
+      routeChanges += 1;
+      chatCtrl.recreateAgent();
+    },
+  });
+
+  const createdAgents = [];
+  let nextModelResponse = { text: '初始回答' };
+
+  const chatCtrl = createChatController({
+    getWebState: () => prefsCtrl.getState().webState,
+    getWebEnabled: () => prefsCtrl.getWebRoute().webEnabled,
+    getNativeWeb: () => prefsCtrl.getWebRoute().nativeWeb,
+    hasModelBridge: () => true,
+    askModelFn: async () => nextModelResponse,
+    agentFactory: (opts) => {
+      createdAgents.push(opts);
+      return {
+        async send(text) {
+          if (typeof opts.model === 'function') {
+            const resp = await opts.model({ messages: [{ role: 'user', content: text }], tools: [] });
+            return { status: 'ok', text: resp.text };
+          }
+          return { status: 'ok', text: `offline:${text}` };
+        },
+        reset() {
+          return true;
+        },
+      };
+    },
+  });
+
+  const events = [];
+  chatCtrl.subscribe((ev) => events.push(ev));
+  await prefsCtrl.init();
+  const sess = chatCtrl.startNewChat({ silent: true, skipPersist: true });
+  chatCtrl.applyModelStatus({ ready: true, enabled: true, hasKey: true, model: 'deepseek-flash', host: 'api.deepseek.com' });
+
+  // Send turn 1 while web is off
+  assert.equal((await chatCtrl.submit('第一轮问题')).status, 'ok');
+  assert.equal(chatCtrl.getActiveSession().id, sess.id);
+  assert.equal(chatCtrl.getActiveSession().messages.length, 2);
+
+  // Toggle web -> native switches to ask (client web)
+  assert.equal(prefsCtrl.toggleWeb().ok, true);
+  assert.equal(toggleCalls, 1);
+  currentWebState = { enabled: true, mode: 'ask', nativeWeb: false, blocked: false, provider: 'duckduckgo', reason: '' };
+  prefsCtrl.refreshWebState();
+  let lastAgent = createdAgents[createdAgents.length - 1];
+  assert.equal(lastAgent.webEnabled, true);
+  assert.equal(lastAgent.nativeWeb, false);
+  assert.equal(lastAgent.history.length, 2); // conversation preserved!
+  assert.equal(chatCtrl.getActiveSession().id, sess.id);
+
+  // Switch route from client web (ask) -> DeepSeek native (webEnabled stays true overall, route changes!)
+  currentWebState = { enabled: true, mode: 'auto', nativeWeb: true, blocked: false, provider: 'deepseek', reason: '' };
+  prefsCtrl.refreshWebState();
+  lastAgent = createdAgents[createdAgents.length - 1];
+  assert.equal(lastAgent.webEnabled, false);
+  assert.equal(lastAgent.nativeWeb, true);
+  assert.equal(lastAgent.history.length, 2); // conversation preserved!
+  assert.equal(chatCtrl.getActiveSession().id, sess.id);
+  assert.equal(routeChanges, 2);
+
+  // DeepSeek native response returns response.sources + response.serverWeb from askModelFn
+  nextModelResponse = {
+    text: 'DeepSeek 联网结论',
+    sources: [
+      { url: 'https://api-docs.deepseek.com/news', title: 'DeepSeek 官方文档' },
+      { url: 'https://api-docs.deepseek.com/news', title: '重复条目' },
+      { url: 'http://insecure.example/x', title: '非HTTPS过滤' },
+      { url: 'javascript:alert(1)', title: '恶意过滤' },
+    ],
+    serverWeb: { search: 2, fetch: 1, failed: 0 },
+  };
+  assert.equal((await chatCtrl.submit('查询最新文档')).status, 'ok');
+  const turnEnd = events.filter((e) => e.type === 'turn-end' && e.succeeded).pop();
+  assert.ok(turnEnd);
+  assert.equal(turnEnd.sources.length, 1);
+  assert.equal(turnEnd.sources[0].url, 'https://api-docs.deepseek.com/news');
+  assert.deepEqual(turnEnd.serverWeb, { search: 2, fetch: 1, failed: 0 });
+  assert.equal(chatCtrl.getActiveSession().messages.length, 4);
+
+  // Blocked route rebuilds agent with both flags false while keeping conversation
+  currentWebState = { enabled: false, mode: 'ask', nativeWeb: false, blocked: true, provider: 'deepseek', reason: '模型不支持' };
+  prefsCtrl.refreshWebState();
+  lastAgent = createdAgents[createdAgents.length - 1];
+  assert.equal(lastAgent.webEnabled, false);
+  assert.equal(lastAgent.nativeWeb, false);
+  assert.equal(lastAgent.history.length, 4);
+  assert.equal(chatCtrl.getActiveSession().id, sess.id);
+});
+
+console.log(`\nALL PASSED: ${passed.length} preview05/preview06/preview07 controller/domain test groups.`);

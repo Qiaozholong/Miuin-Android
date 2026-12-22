@@ -1,4 +1,4 @@
-# Miuin Android · 0.9.0-preview06
+# Miuin Android · 0.9.0-preview07
 
 带互动立绘的 Android 对话助手。主应用可以独立运行。需要本地 Python 或 Shell 时，再安装同签名的 **Miuin Runtime preview02**。
 
@@ -7,12 +7,26 @@
 | [主应用](main-app/) | 离线 Mock、可选 OpenAI 兼容模型、隔离的 Rhino 脚本、CSV 汇总和导出 | Android 8.0+ |
 | [Runtime](runtime/) | Ubuntu Base 24.04.3、Python 3.12、PRoot、持久化工作区 | ARM64，无联网权限，独立应用 UID |
 
+## preview07
+
+聊天栏的地球按钮可关闭或恢复联网。关闭后普通模型对话仍会发送到已配置的服务。工具权限设为「禁用」时，客户端和服务端联网都不可用。升级保留已有的搜索服务选择。
+
+### 使用 DeepSeek 原生联网
+
+1. 在模型设置保存并启用官方 HTTPS 服务（https://api.deepseek.com 或 https://api.deepseek.com/v1），模型填 deepseek-flash。
+2. 在「工具权限与预算」打开「联网权限与搜索服务」，选择「自动联网」和「DeepSeek 原生」，保存。恢复自动联网需要确认。
+3. 新建会话提问，例如「查一下 IANA 对 example.org 用途的说明，列出来源」。模型自行判断是否搜索或读取链接，开启开关并不保证每次都会搜索。
+
+原生模式直接在 Chat Completions 中声明 deepseek_web_search 和 deepseek_read_url，使用当前模型的凭据，不另行请求独立 Search / Fetch 接口。服务端执行可能增加 Token 用量。普通模型连接测试和单独摘要请求不启用原生联网。协议细节见 [DeepSeek 联网工具指南](https://api-docs.deepseek.com/zh-cn/guides/web_tools/)。
+
+服务端搜索无法逐次审批或在手机上过滤目标域名。有拒绝域名时，原生联网会被阻止。需要逐次确认、域名控制或下载文本时，选 DuckDuckGo 或 Brave。客户端逐次询问保留已信任域名的例外，下载仍需确认。模式、端点或模型不兼容时不会自动切换服务。Runtime 仍为可选的 preview02，不需要升级。
+
 ## preview06
 
 - 助手预设、全局提示词、会话指令、上下文预览、估算、固定与排除。模型摘要需确认，可能计费。
 - 原生模型设置支持多配置、手动获取模型列表、采样参数和用量估算。
 - 联网默认询问。DuckDuckGo 网页搜索免密钥但可能限流，Brave Search 需单独密钥。仅读取公网 HTTPS，不跟随跳转。下载到 Runtime preview02 仅支持 64 KiB 以内的 UTF-8 文本。搜索词和结果可能交给外部服务。
-- 本版仅离线测试，以下设备验收记录对应 preview05。
+- preview06 曾在 Ace 6 上实测模型对话和网页读取，DuckDuckGo 搜索未成功。
 
 ## preview05
 

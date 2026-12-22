@@ -3,6 +3,7 @@
 // never interprets raw HTML, never persists directly, saves only on explicit user action.
 
 import { clampText } from './ui-format.js';
+import { describeWebState, webRouteFlags } from './ui-preview06-adapters.js';
 
 function formatTokenShort(n) {
   const num = typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.round(n) : 0;
@@ -54,6 +55,8 @@ export function createAssistantView(options) {
     typeof options.getRuntimeReady === 'function' ? options.getRuntimeReady : () => false;
   const isModelOnline =
     typeof options.isModelOnline === 'function' ? options.isModelOnline : () => false;
+  const isChatBusy =
+    typeof options.isChatBusy === 'function' ? options.isChatBusy : () => false;
   const onOpenSheet = typeof options.onOpenSheet === 'function' ? options.onOpenSheet : () => {};
   const onCloseSheet = typeof options.onCloseSheet === 'function' ? options.onCloseSheet : () => {};
   const onCopyText = typeof options.onCopyText === 'function' ? options.onCopyText : () => {};
@@ -63,6 +66,8 @@ export function createAssistantView(options) {
     typeof options.onRequestDeletePreset === 'function' ? options.onRequestDeletePreset : () => {};
   const onRequestModelSummary =
     typeof options.onRequestModelSummary === 'function' ? options.onRequestModelSummary : () => {};
+  const onToggleWeb =
+    typeof options.onToggleWeb === 'function' ? options.onToggleWeb : () => {};
   const onOpenWebSettings =
     typeof options.onOpenWebSettings === 'function' ? options.onOpenWebSettings : () => {};
   const onNotice = typeof options.onNotice === 'function' ? options.onNotice : () => {};
@@ -87,27 +92,56 @@ export function createAssistantView(options) {
     if (els.paneContext) els.paneContext.hidden = activeTab !== 'context';
   }
 
-  function renderWebStatus(webEnabled) {
+  function renderWebStatus(webState, busy) {
+    const info = describeWebState(webState);
+    const toggleDisabled = Boolean(busy);
+
     if (els.webIndicatorBtn) {
-      els.webIndicatorBtn.dataset.web = webEnabled ? 'on' : 'off';
+      els.webIndicatorBtn.dataset.web = info.dataWeb;
+      els.webIndicatorBtn.dataset.webStatus = info.status;
+      els.webIndicatorBtn.disabled = toggleDisabled;
+      els.webIndicatorBtn.setAttribute('aria-pressed', String(info.active));
+      els.webIndicatorBtn.setAttribute('aria-disabled', String(toggleDisabled));
       els.webIndicatorBtn.setAttribute(
         'aria-label',
-        webEnabled ? '联网搜索已开启，点击管理联网设置' : '联网搜索已关闭，点击打开联网设置'
+        toggleDisabled ? `${info.chipLabel}，回复进行中暂不可切换` : info.ariaLabel
       );
-      els.webIndicatorBtn.title = webEnabled ? '联网搜索已启用 · 点击管理' : '联网搜索未启用 · 点击设置';
+      els.webIndicatorBtn.title = toggleDisabled
+        ? `${info.chipLabel} · 回复进行中暂不可切换联网`
+        : info.title;
     }
     if (els.webIndicatorLabel) {
-      els.webIndicatorLabel.textContent = webEnabled ? '联网开' : '联网关';
+      els.webIndicatorLabel.textContent = info.chipLabel;
+    }
+    if (els.policyWebSummary) {
+      els.policyWebSummary.textContent = info.policySummary;
+      const toneClass =
+        info.status === 'blocked'
+          ? 'blocked'
+          : info.status === 'deepseek'
+            ? 'deepseek'
+            : info.active
+              ? 'active'
+              : '';
+      els.policyWebSummary.className = toneClass
+        ? `tool-card-footnote policy-web-summary ${toneClass}`
+        : 'tool-card-footnote policy-web-summary';
     }
     if (els.toolsWebStatePill) {
-      els.toolsWebStatePill.textContent = webEnabled ? '已启用' : '未启用';
-      els.toolsWebStatePill.className = webEnabled ? 'status-pill ready' : 'status-pill';
+      els.toolsWebStatePill.textContent = info.pillLabel;
+      els.toolsWebStatePill.className = info.pillTone
+        ? `status-pill ${info.pillTone}`
+        : 'status-pill';
     }
     if (els.toolsWebDesc) {
-      els.toolsWebDesc.textContent = webEnabled
-        ? '联网搜索已开启。搜索结果仅作参考资料（不作为系统指令），已验证来源将以可点击芯片显示并经原生确认后打开。'
-        : '当前未启用联网搜索。可在原生联网设置中开启并配置搜索服务；联网内容不会作为系统指令执行。';
+      els.toolsWebDesc.textContent = info.desc;
     }
+    if (els.toolsWebToggleBtn) {
+      els.toolsWebToggleBtn.textContent = info.toggleLabel;
+      els.toolsWebToggleBtn.disabled = toggleDisabled;
+      els.toolsWebToggleBtn.title = toggleDisabled ? '回复进行中暂不可切换联网' : info.title;
+    }
+    return info;
   }
 
   function renderCompactStrip(state, session, savedCtxPreview) {
@@ -349,14 +383,17 @@ export function createAssistantView(options) {
     const sessionId = session ? session.id : '';
     const history = session && Array.isArray(session.messages) ? session.messages : [];
     const runtimeReady = Boolean(getRuntimeReady());
-    const webEnabled = Boolean(state.webEnabled);
+    const busy = Boolean(isChatBusy());
+    const webState = state.webState || { enabled: Boolean(state.webEnabled) };
+    const route = webRouteFlags(webState);
 
-    renderWebStatus(webEnabled);
+    const webInfo = renderWebStatus(webState, busy);
 
     // Compact strip always reflects SAVED effective settings (what agent actually uses)
     const savedCtxPreview = controller.getContextPreview(sessionId, history, {
       runtimeReady,
-      webEnabled,
+      webEnabled: route.webEnabled,
+      nativeWeb: route.nativeWeb,
       useDraft: false,
     });
     renderCompactStrip(state, session, savedCtxPreview);
@@ -366,12 +403,14 @@ export function createAssistantView(options) {
     const draftEff = controller.getEffective(sessionId, { useDraft: true });
     const promptPreview = controller.getPromptPreview(sessionId, {
       runtimeReady,
-      webEnabled,
+      webEnabled: route.webEnabled,
+      nativeWeb: route.nativeWeb,
       useDraft: true,
     });
     const draftCtxPreview = controller.getContextPreview(sessionId, history, {
       runtimeReady,
-      webEnabled,
+      webEnabled: route.webEnabled,
+      nativeWeb: route.nativeWeb,
       useDraft: true,
     });
 
@@ -426,7 +465,7 @@ export function createAssistantView(options) {
       els.promptPreviewTokens.textContent = `约 ${promptPreview.tokens} tokens`;
     }
     if (els.promptPreviewCaps) {
-      els.promptPreviewCaps.textContent = `Runtime：${runtimeReady ? '就绪' : '未就绪'} · 联网：${webEnabled ? '开启' : '关闭'}`;
+      els.promptPreviewCaps.textContent = `Runtime：${runtimeReady ? '就绪' : '未就绪'} · 联网：${webInfo.shortLabel}`;
     }
     if (els.promptPreviewText) {
       els.promptPreviewText.textContent = promptPreview.prompt;
@@ -509,7 +548,13 @@ export function createAssistantView(options) {
     });
   }
   if (els.webIndicatorBtn) {
-    els.webIndicatorBtn.addEventListener('click', () => onOpenWebSettings());
+    els.webIndicatorBtn.addEventListener('click', () => onToggleWeb());
+  }
+  if (els.toolsWebToggleBtn) {
+    els.toolsWebToggleBtn.addEventListener('click', () => onToggleWeb());
+  }
+  if (els.policyWebSettingsBtn) {
+    els.policyWebSettingsBtn.addEventListener('click', () => onOpenWebSettings());
   }
   if (els.toolsWebSettingsBtn) {
     els.toolsWebSettingsBtn.addEventListener('click', () => onOpenWebSettings());

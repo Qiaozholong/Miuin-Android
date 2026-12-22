@@ -119,25 +119,77 @@
 
 .web-chip {
   flex: 0 0 auto;
+  max-width: 144px;
 }
 
-.web-chip-dot {
+.web-chip-globe {
   flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-3);
+  color: var(--text-3);
+  transition: color 0.16s ease, filter 0.16s ease;
 }
 
-.web-chip[data-web="on"] {
+.web-chip[data-web="on"],
+.web-chip[data-web-status="ask"] {
   color: var(--mint);
   border-color: var(--line-mint);
   background: var(--mint-soft);
 }
 
-.web-chip[data-web="on"] .web-chip-dot {
-  background: var(--mint);
-  box-shadow: 0 0 7px rgba(134, 243, 215, 0.75);
+.web-chip[data-web="on"] .web-chip-globe,
+.web-chip[data-web-status="ask"] .web-chip-globe {
+  color: var(--mint);
+  filter: drop-shadow(0 0 5px rgba(134, 243, 215, 0.55));
+}
+
+.web-chip[data-web-status="auto"] {
+  color: #a7f8ff;
+  border-color: rgba(134, 243, 215, 0.62);
+  background: rgba(18, 62, 68, 0.56);
+}
+
+.web-chip[data-web-status="auto"] .web-chip-globe {
+  color: #a7f8ff;
+  filter: drop-shadow(0 0 6px rgba(134, 243, 215, 0.72));
+}
+
+.web-chip[data-web-status="deepseek"] {
+  color: #d7dcff;
+  border-color: rgba(157, 166, 255, 0.56);
+  background: linear-gradient(135deg, rgba(123, 132, 247, 0.24) 0%, rgba(134, 243, 215, 0.16) 100%);
+}
+
+.web-chip[data-web-status="deepseek"] .web-chip-globe {
+  color: var(--mint);
+  filter: drop-shadow(0 0 5px rgba(157, 166, 255, 0.75));
+}
+
+.web-chip[data-web="blocked"],
+.web-chip[data-web-status="blocked"] {
+  color: var(--danger);
+  border-color: rgba(255, 156, 178, 0.44);
+  background: var(--danger-soft);
+}
+
+.web-chip[data-web="blocked"] .web-chip-globe,
+.web-chip[data-web-status="blocked"] .web-chip-globe {
+  color: var(--danger);
+}
+
+.policy-web-summary {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.policy-web-summary.blocked {
+  color: var(--danger);
+}
+
+.policy-web-summary.deepseek {
+  color: var(--violet);
+}
+
+.policy-web-summary.active {
+  color: var(--mint);
 }
 
 /* ==================== Assistant & Context Sheet ==================== */
@@ -634,10 +686,22 @@
   border: 1px solid rgba(134, 243, 215, 0.22);
 }
 
+.sources-strip.has-failed {
+  border-color: rgba(255, 217, 156, 0.36);
+}
+
+.sources-strip.server-web-only {
+  padding: 6px 10px;
+}
+
 .sources-head {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-3);
+}
+
+.sources-strip.has-failed .sources-head {
+  color: var(--warn);
 }
 
 .sources-list {
@@ -710,11 +774,20 @@
   }
 
   .assistant-chip {
-    max-width: 104px;
+    max-width: 94px;
   }
 
   .meter-chip {
-    min-width: 72px;
+    min-width: 68px;
+  }
+
+  .web-chip {
+    max-width: 122px;
+  }
+
+  .web-chip-globe {
+    width: 12px;
+    height: 12px;
   }
 
   .ctx-meter-label {

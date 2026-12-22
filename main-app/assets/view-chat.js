@@ -3,7 +3,11 @@
 
 import { renderMarkdown } from './render.js';
 import { formatBytes, formatDurationMs } from './ui-format.js';
-import { sanitizeSources } from './ui-preview06-adapters.js';
+import {
+  sanitizeSources,
+  sanitizeServerWeb,
+  formatServerWebSummary,
+} from './ui-preview06-adapters.js';
 
 export { formatBytes, formatDurationMs };
 
@@ -419,56 +423,74 @@ export function createReasoningFoldout(initialText = '', { streaming = false } =
 }
 
 /**
- * Clickable verified source chips strip.
+ * Clickable verified source chips strip (with optional DeepSeek serverWeb counts).
  * Uses <button> elements invoking native confirmation via onOpenSource(url); never raw links.
  */
-export function buildSourcesStrip(rawSources, { onOpenSource } = {}) {
+export function buildSourcesStrip(rawSources, { onOpenSource, serverWeb = null } = {}) {
   const sources = sanitizeSources(rawSources);
-  if (sources.length === 0) return null;
+  const cleanServerWeb = sanitizeServerWeb(serverWeb);
+  if (sources.length === 0 && !cleanServerWeb) return null;
 
   const wrap = document.createElement('div');
   wrap.className = 'sources-strip';
+  if (cleanServerWeb && cleanServerWeb.failed > 0) {
+    wrap.classList.add('has-failed');
+  }
+  if (sources.length === 0 && cleanServerWeb) {
+    wrap.classList.add('server-web-only');
+  }
   wrap.setAttribute('role', 'region');
-  wrap.setAttribute('aria-label', '已验证参考来源');
+  wrap.setAttribute('aria-label', sources.length > 0 ? '已验证参考来源' : '服务端联网统计');
 
+  const swSummary = cleanServerWeb ? formatServerWebSummary(cleanServerWeb) : '';
   const head = document.createElement('div');
   head.className = 'sources-head';
-  head.textContent = `参考来源（${sources.length} · 点击需原生确认）`;
+  if (sources.length > 0 && swSummary) {
+    head.textContent = `参考来源（${sources.length} · 服务端联网：${swSummary} · 点击需原生确认）`;
+  } else if (sources.length > 0) {
+    head.textContent = `参考来源（${sources.length} · 点击需原生确认）`;
+  } else {
+    head.textContent = `DeepSeek 服务端联网：${swSummary}`;
+  }
+  wrap.append(head);
 
-  const list = document.createElement('div');
-  list.className = 'sources-list';
+  if (sources.length > 0) {
+    const list = document.createElement('div');
+    list.className = 'sources-list';
 
-  for (let i = 0; i < sources.length; i += 1) {
-    const src = sources[i];
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = 'source-chip';
-    chip.dataset.sourceUrl = src.url;
-    chip.title = src.url;
-    chip.setAttribute('aria-label', `打开来源：${src.title}（${src.host}）`);
+    for (let i = 0; i < sources.length; i += 1) {
+      const src = sources[i];
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'source-chip';
+      chip.dataset.sourceUrl = src.url;
+      chip.title = src.url;
+      chip.setAttribute('aria-label', `打开来源：${src.title}（${src.host}）`);
 
-    const idx = document.createElement('span');
-    idx.className = 'source-chip-idx';
-    idx.textContent = String(i + 1);
+      const idx = document.createElement('span');
+      idx.className = 'source-chip-idx';
+      idx.textContent = String(i + 1);
 
-    const titleEl = document.createElement('span');
-    titleEl.className = 'source-chip-title';
-    titleEl.textContent = src.title;
+      const titleEl = document.createElement('span');
+      titleEl.className = 'source-chip-title';
+      titleEl.textContent = src.title;
 
-    const hostEl = document.createElement('span');
-    hostEl.className = 'source-chip-host';
-    hostEl.textContent = src.host;
+      const hostEl = document.createElement('span');
+      hostEl.className = 'source-chip-host';
+      hostEl.textContent = src.host;
 
-    chip.append(idx, titleEl, hostEl);
-    chip.addEventListener('click', () => {
-      if (typeof onOpenSource === 'function') {
-        onOpenSource(src.url, src);
-      }
-    });
-    list.append(chip);
+      chip.append(idx, titleEl, hostEl);
+      chip.addEventListener('click', () => {
+        if (typeof onOpenSource === 'function') {
+          onOpenSource(src.url, src);
+        }
+      });
+      list.append(chip);
+    }
+
+    wrap.append(list);
   }
 
-  wrap.append(head, list);
   return wrap;
 }
 
@@ -481,6 +503,7 @@ export function buildMessageNode({
   toolEntries = null,
   reasoning = '',
   sources = null,
+  serverWeb = null,
   isPinned = false,
   isExcluded = false,
   isLinuxOutput = false,
@@ -570,8 +593,8 @@ export function buildMessageNode({
     );
   }
 
-  if (role === 'assistant' && Array.isArray(sources) && sources.length > 0) {
-    const sourcesNode = buildSourcesStrip(sources, { onOpenSource });
+  if (role === 'assistant' && ((Array.isArray(sources) && sources.length > 0) || serverWeb)) {
+    const sourcesNode = buildSourcesStrip(sources, { onOpenSource, serverWeb });
     if (sourcesNode) article.append(sourcesNode);
   }
 

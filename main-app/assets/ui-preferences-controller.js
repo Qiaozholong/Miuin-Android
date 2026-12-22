@@ -14,12 +14,27 @@ import {
   clonePreferences,
   serializePresetsJson,
   parsePresetsJson,
+  normalizeWebState,
+  webRouteFlags,
   createFallbackPreferencesApi,
   createFallbackContextApi,
 } from './ui-preview06-adapters.js';
 
 function stablePrefsEqual(a, b) {
   return JSON.stringify(normalizePreferences(a)) === JSON.stringify(normalizePreferences(b));
+}
+
+function stableWebStateEqual(a, b) {
+  const na = normalizeWebState(a);
+  const nb = normalizeWebState(b);
+  return (
+    na.enabled === nb.enabled &&
+    na.mode === nb.mode &&
+    na.nativeWeb === nb.nativeWeb &&
+    na.blocked === nb.blocked &&
+    na.provider === nb.provider &&
+    na.reason === nb.reason
+  );
 }
 
 function getSessionEntry(prefs, sessionId) {
@@ -72,16 +87,28 @@ export function createPreferencesController(options = {}) {
   const onSavedCallback = typeof options.onSaved === 'function' ? options.onSaved : null;
   const onWebEnabledChanged =
     typeof options.onWebEnabledChanged === 'function' ? options.onWebEnabledChanged : null;
+  const onWebStateChanged =
+    typeof options.onWebStateChanged === 'function' ? options.onWebStateChanged : null;
 
-  function readWebEnabledSync() {
+  function readWebStateSync() {
+    let legacyEnabled = false;
     try {
-      return typeof prefsApi.webEnabled === 'function' ? Boolean(prefsApi.webEnabled()) : false;
+      legacyEnabled = typeof prefsApi.webEnabled === 'function' ? Boolean(prefsApi.webEnabled()) : false;
     } catch (_) {
-      return false;
+      legacyEnabled = false;
     }
+    try {
+      if (typeof prefsApi.webState === 'function') {
+        return normalizeWebState(prefsApi.webState(), legacyEnabled);
+      }
+    } catch (_) {
+      // Fall back to legacy webEnabled() flag.
+    }
+    return normalizeWebState(null, legacyEnabled);
   }
 
   const initialPrefs = normalizePreferences(null);
+  const initialWebState = readWebStateSync();
   const store = createStore({
     loaded: false,
     loadFailed: false,
@@ -90,7 +117,8 @@ export function createPreferencesController(options = {}) {
     dirty: false,
     saved: clonePreferences(initialPrefs),
     draft: clonePreferences(initialPrefs),
-    webEnabled: readWebEnabledSync(),
+    webState: initialWebState,
+    webEnabled: Boolean(initialWebState.enabled && !initialWebState.blocked),
     statusText: '',
     statusTone: '',
     jsonStatusText: '',
@@ -108,7 +136,7 @@ export function createPreferencesController(options = {}) {
     if (nextCtx && typeof nextCtx === 'object') {
       contextApi = nextCtx;
     }
-    refreshWebEnabled();
+    refreshWebState();
   }
 
   function updateDraft(mutator, extra = {}) {
@@ -127,11 +155,12 @@ export function createPreferencesController(options = {}) {
   async function init() {
     loadSeq += 1;
     const seq = loadSeq;
-    const web = readWebEnabledSync();
+    const webSt = readWebStateSync();
     try {
       const raw = await prefsApi.loadPreferences();
       if (seq !== loadSeq) return store.getState().saved;
       const loaded = normalizePreferences(raw);
+      const latestWebSt = readWebStateSync();
       store.setState((prev) => ({
         ...prev,
         loaded: true,
@@ -139,7 +168,8 @@ export function createPreferencesController(options = {}) {
         saved: clonePreferences(loaded),
         draft: prev.dirty ? prev.draft : clonePreferences(loaded),
         dirty: prev.dirty ? !stablePrefsEqual(prev.draft, loaded) : false,
-        webEnabled: readWebEnabledSync(),
+        webState: latestWebSt,
+        webEnabled: Boolean(latestWebSt.enabled && !latestWebSt.blocked),
       }));
       if (onSavedCallback) onSavedCallback(store.getState().saved);
       return loaded;
@@ -149,7 +179,8 @@ export function createPreferencesController(options = {}) {
         ...prev,
         loaded: false,
         loadFailed: true,
-        webEnabled: web,
+        webState: webSt,
+        webEnabled: Boolean(webSt.enabled && !webSt.blocked),
         statusText: safeErrorMessage(err, '读取助手设置失败，当前使用临时默认设置。'),
         statusTone: 'warn',
       }));
@@ -157,14 +188,34 @@ export function createPreferencesController(options = {}) {
     }
   }
 
-  function refreshWebEnabled() {
-    const prevWeb = store.getState().webEnabled;
-    const nextWeb = readWebEnabledSync();
-    if (nextWeb !== prevWeb) {
-      store.setState((prev) => ({ ...prev, webEnabled: nextWeb }));
-      if (onWebEnabledChanged) onWebEnabledChanged(nextWeb);
+  function refreshWebState() {
+    const prevState = store.getState();
+    const prevWebState = prevState.webState;
+    const prevWebEnabled = prevState.webEnabled;
+    const nextWebState = readWebStateSync();
+    const nextWebEnabled = Boolean(nextWebState.enabled && !nextWebState.blocked);
+    const changed = !stableWebStateEqual(prevWebState, nextWebState);
+    if (changed || nextWebEnabled !== prevWebEnabled) {
+      store.setState((prev) => ({
+        ...prev,
+        webState: nextWebState,
+        webEnabled: nextWebEnabled,
+      }));
+      if (onWebStateChanged) onWebStateChanged(nextWebState, prevWebState);
+      if (nextWebEnabled !== prevWebEnabled && onWebEnabledChanged) {
+        onWebEnabledChanged(nextWebEnabled);
+      }
     }
-    return nextWeb;
+    return nextWebState;
+  }
+
+  function refreshWebEnabled() {
+    const next = refreshWebState();
+    return Boolean(next.enabled && !next.blocked);
+  }
+
+  function getWebRoute() {
+    return webRouteFlags(store.getState().webState);
   }
 
   // ==================== Draft Editors (No Auto-Save) ====================
@@ -777,15 +828,22 @@ export function createPreferencesController(options = {}) {
     return createFallbackPreferencesApi().effectivePreferences(source, sid);
   }
 
-  function getPromptPreview(sessionId, { runtimeReady = false, webEnabled, useDraft = true } = {}) {
+  function getPromptPreview(
+    sessionId,
+    { runtimeReady = false, webEnabled, nativeWeb, useDraft = true } = {}
+  ) {
     const eff = getEffective(sessionId, { useDraft });
-    const web = typeof webEnabled === 'boolean' ? webEnabled : store.getState().webEnabled;
+    const route = getWebRoute();
+    const resolvedNativeWeb = typeof nativeWeb === 'boolean' ? nativeWeb : route.nativeWeb;
+    const resolvedWebEnabled =
+      typeof webEnabled === 'boolean' ? webEnabled && !resolvedNativeWeb : route.webEnabled;
     let prompt = '';
     try {
       prompt = String(
         contextApi.buildSystemPrompt(eff, {
           runtimeReady: Boolean(runtimeReady),
-          webEnabled: Boolean(web),
+          webEnabled: Boolean(resolvedWebEnabled),
+          nativeWeb: Boolean(resolvedNativeWeb),
         }) || ''
       );
     } catch (_) {
@@ -797,22 +855,42 @@ export function createPreferencesController(options = {}) {
     } catch (_) {
       tokens = 0;
     }
-    return { prompt, tokens, runtimeReady: Boolean(runtimeReady), webEnabled: Boolean(web) };
+    return {
+      prompt,
+      tokens,
+      runtimeReady: Boolean(runtimeReady),
+      webEnabled: Boolean(resolvedWebEnabled),
+      nativeWeb: Boolean(resolvedNativeWeb),
+    };
   }
 
-  function getContextPreview(sessionId, history, { runtimeReady = false, webEnabled, useDraft = true } = {}) {
+  function getContextPreview(
+    sessionId,
+    history,
+    { runtimeReady = false, webEnabled, nativeWeb, useDraft = true } = {}
+  ) {
     const eff = getEffective(sessionId, { useDraft });
+    const route = getWebRoute();
+    const resolvedNativeWeb = typeof nativeWeb === 'boolean' ? nativeWeb : route.nativeWeb;
+    const resolvedWebEnabled =
+      typeof webEnabled === 'boolean' ? webEnabled && !resolvedNativeWeb : route.webEnabled;
     const safeHistory = Array.isArray(history)
       ? history
           .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
           .map((m) => ({ role: m.role, text: m.text }))
       : [];
-    const promptInfo = getPromptPreview(sessionId, { runtimeReady, webEnabled, useDraft });
+    const promptInfo = getPromptPreview(sessionId, {
+      runtimeReady,
+      webEnabled: resolvedWebEnabled,
+      nativeWeb: resolvedNativeWeb,
+      useDraft,
+    });
     let preview = { messages: [], estimatedTokens: 0 };
     try {
       const raw = contextApi.previewContext(safeHistory, eff, {
         runtimeReady: Boolean(runtimeReady),
-        webEnabled: Boolean(webEnabled),
+        webEnabled: Boolean(resolvedWebEnabled),
+        nativeWeb: Boolean(resolvedNativeWeb),
       });
       if (raw && typeof raw === 'object') {
         preview = {
@@ -847,6 +925,21 @@ export function createPreferencesController(options = {}) {
     };
   }
 
+  function toggleWeb() {
+    try {
+      if (typeof prefsApi.toggleWeb !== 'function') {
+        return { ok: false, error: '当前宿主暂不支持快捷切换联网，请在联网设置中调整。' };
+      }
+      const res = prefsApi.toggleWeb();
+      if (res === false) {
+        return { ok: false, error: '当前宿主暂不支持快捷切换联网，请在联网设置中调整。' };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: safeErrorMessage(err, '无法切换联网状态。') };
+    }
+  }
+
   function openWebSettings() {
     try {
       prefsApi.openWebSettings();
@@ -875,7 +968,10 @@ export function createPreferencesController(options = {}) {
     getState: store.getState,
     setAdapters,
     init,
+    refreshWebState,
     refreshWebEnabled,
+    getWebRoute,
+    toggleWeb,
     setGlobalPrompt,
     setContextWindow,
     setAutoCompact,

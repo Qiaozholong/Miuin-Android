@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible local APK builder for the Miuin main app 0.9.0-preview06.
+"""Reproducible local APK builder for the Miuin main app 0.9.0-preview07.
 
 The main app intentionally contains NO PRoot binaries, Ubuntu rootfs, LinuxRunner, or same-UID
 shell fallback. It compiles Android resources with aapt2, Java 8 sources + Rhino jar with
@@ -25,8 +25,8 @@ from typing import Any
 IS_WINDOWS = os.name == "nt"
 DEFAULT_MIN_SDK = 26
 DEFAULT_TARGET_SDK = 35
-DEFAULT_VERSION_CODE = 6
-DEFAULT_VERSION_NAME = "0.9.0-preview06"
+DEFAULT_VERSION_CODE = 7
+DEFAULT_VERSION_NAME = "0.9.0-preview07"
 EXPECTED_PACKAGE = "dev.miuin.app"
 DEFAULT_R_PACKAGE = "dev.miuin.app"
 EXPECTED_LABEL = "Miuin"
@@ -55,6 +55,12 @@ FORBIDDEN_DEX_STRINGS = (
     b"dev.miuin.linuxlab",
 )
 REQUIRED_DEX_STRINGS = (
+    b"Ldev/miuin/app/WebPolicy;",
+    b"Ldev/miuin/app/WebSettingsDialog;",
+    b"deepseek_web_search",
+    b"deepseek_read_url",
+    b"webState",
+    b"toggleWeb",
     b"Ldev/miuin/app/MainActivity;",
     b"Ldev/miuin/app/SandboxService;",
     b"Ldev/miuin/app/RuntimeClient;",
@@ -596,7 +602,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     script_dir = Path(__file__).resolve().parent
     default_sdk = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
     default_jdk = os.environ.get("JAVA_HOME")
-    parser = argparse.ArgumentParser(description="Build and verify Miuin 0.9.0-preview06 main app APK.")
+    parser = argparse.ArgumentParser(description="Build and verify Miuin 0.9.0-preview07 main app APK.")
     parser.add_argument("--sdk", type=Path, default=Path(default_sdk) if default_sdk else None)
     parser.add_argument("--android-jar", type=Path, default=None)
     parser.add_argument("--build-tools", type=Path, default=None)

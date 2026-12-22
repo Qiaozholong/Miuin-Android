@@ -46,6 +46,10 @@ python runtime/build.py @opts --build-dir work/runtime --out work/Miuin-Runtime.
 node main-app/tests/history/run.mjs
 node main-app/tests/agent/run.mjs
 node main-app/tests/tools05/run.mjs
+node main-app/tests/domain06/run.mjs
+node main-app/tests/preferences06/run.mjs
+node main-app/tests/web07/routing.mjs
+python main-app/tests/web07/test_route.py
 node main-app/tests/ux/controllers.test.mjs
 python main-app/tests/native05/run_tests.py --jdk $env:JAVA_HOME
 node main-app/tests/ui/test_bridge.mjs
