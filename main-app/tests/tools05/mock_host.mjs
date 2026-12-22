@@ -189,6 +189,36 @@ export function createMockHost(options = {}) {
         return { path: state.importPath, size: state.importSize };
       case 'export_file':
         return { path: args && typeof args.path === 'string' ? args.path : 'exported.txt' };
+      case 'web_search': {
+        const query = args && typeof args.query === 'string' ? args.query : '';
+        return {
+          results: [
+            {
+              title: `示例搜索结果：${query}`,
+              url: 'https://example.org/docs/guide',
+              snippet: '这是离线模拟返回的公开网页摘要。',
+            },
+          ],
+        };
+      }
+      case 'web_fetch': {
+        const url = args && typeof args.url === 'string' ? args.url : 'https://example.org/docs/guide';
+        return {
+          url,
+          title: '示例文档页面',
+          text: '这是离线模拟抓取的网页正文文本。',
+          truncated: false,
+        };
+      }
+      case 'download_file': {
+        const path = args && args.path;
+        if (Object.prototype.hasOwnProperty.call(state.files, path)) {
+          return errorResponse('同名文件已存在，仅支持创建新文件。');
+        }
+        const content = `downloaded:${args && args.url ? args.url : ''}`;
+        state.files[path] = content;
+        return { path, size: utf8Bytes(content) };
+      }
       default:
         return errorResponse('未知工具。');
     }
