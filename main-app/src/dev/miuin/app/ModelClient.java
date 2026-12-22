@@ -12,6 +12,7 @@ import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,16 +65,23 @@ final class ModelClient {
         final String model;
         final int maxOutputTokens;
         final ModelProfile profile;
+        final boolean nativeWeb;
 
         Config(String baseUrl, String model, int maxOutputTokens) {
-            this(baseUrl, model, maxOutputTokens, null);
+            this(baseUrl, model, maxOutputTokens, null, false);
         }
 
         Config(String baseUrl, String model, int maxOutputTokens, ModelProfile profile) {
+            this(baseUrl, model, maxOutputTokens, profile, false);
+        }
+
+        Config(String baseUrl, String model, int maxOutputTokens, ModelProfile profile,
+               boolean nativeWeb) {
             this.profile = profile;
             this.baseUrl = baseUrl;
             this.model = model;
             this.maxOutputTokens = maxOutputTokens;
+            this.nativeWeb = nativeWeb;
         }
     }
 
@@ -96,15 +104,29 @@ final class ModelClient {
         final int outputTokens;
         final boolean usageComplete;
         final String finishReason;
+        final List<DeepSeekWebTools.Source> sources;
+        final DeepSeekWebTools.ServerWebStats serverWeb;
 
         Response(String text, List<ToolCall> toolCalls, int inputTokens, int outputTokens,
                  boolean usageComplete, String finishReason) {
+            this(text, toolCalls, inputTokens, outputTokens, usageComplete, finishReason,
+                    Collections.<DeepSeekWebTools.Source>emptyList(), null);
+        }
+
+        Response(String text, List<ToolCall> toolCalls, int inputTokens, int outputTokens,
+                 boolean usageComplete, String finishReason,
+                 List<DeepSeekWebTools.Source> sources,
+                 DeepSeekWebTools.ServerWebStats serverWeb) {
             this.text = text;
             this.toolCalls = toolCalls;
             this.inputTokens = inputTokens;
             this.outputTokens = outputTokens;
             this.usageComplete = usageComplete;
             this.finishReason = finishReason;
+            this.sources = sources == null
+                    ? Collections.<DeepSeekWebTools.Source>emptyList()
+                    : sources;
+            this.serverWeb = serverWeb != null && serverWeb.hasAny() ? serverWeb : null;
         }
 
         /** Serializes to the JS harness model-response shape, embedding validated args objects. */
@@ -123,7 +145,27 @@ final class ModelClient {
             sb.append("],\"usage\":{\"inputTokens\":").append(inputTokens)
                     .append(",\"outputTokens\":").append(outputTokens)
                     .append(",\"complete\":").append(usageComplete ? "true" : "false")
-                    .append("}}");
+                    .append('}');
+            if (!sources.isEmpty()) {
+                sb.append(",\"sources\":[");
+                for (int i = 0; i < sources.size(); i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    DeepSeekWebTools.Source s = sources.get(i);
+                    sb.append("{\"url\":").append(MiniJson.quote(s.url))
+                            .append(",\"title\":").append(MiniJson.quote(s.title))
+                            .append('}');
+                }
+                sb.append(']');
+            }
+            if (serverWeb != null && serverWeb.hasAny()) {
+                sb.append(",\"serverWeb\":{\"search\":").append(serverWeb.search)
+                        .append(",\"fetch\":").append(serverWeb.fetch)
+                        .append(",\"failed\":").append(serverWeb.failed)
+                        .append('}');
+            }
+            sb.append('}');
             return sb.toString();
         }
     }
@@ -275,6 +317,9 @@ final class ModelClient {
                         Map<?, ?> tc = (Map<?, ?>) tcObj;
                         String id = requireString(tc.get("id"), "工具调用编号无效。");
                         String name = requireString(tc.get("name"), "工具调用名称无效。");
+                        if (DeepSeekWebTools.isReservedServerToolName(name)) {
+                            throw new ModelException("工具调用名称无效。");
+                        }
                         Object args = tc.get("args");
                         if (!(args instanceof Map)) {
                             throw new ModelException("工具调用参数格式无效。");
@@ -308,6 +353,7 @@ final class ModelClient {
             oaMessages.add(out);
         }
 
+        boolean nativeWebAllowed = DeepSeekWebTools.isAllowed(config);
         List<Object> oaTools = new ArrayList<Object>();
         Object toolsObj = req.get("tools");
         if (toolsObj != null) {
@@ -324,7 +370,8 @@ final class ModelClient {
                 }
                 Map<?, ?> t = (Map<?, ?>) tObj;
                 String name = requireString(t.get("name"), "模型工具名称无效。");
-                if (!name.matches(TOOL_NAME_PATTERN)) {
+                if (!name.matches(TOOL_NAME_PATTERN)
+                        || DeepSeekWebTools.isReservedServerToolName(name)) {
                     throw new ModelException("模型工具名称无效。");
                 }
                 Object descObj = t.get("description");
@@ -336,6 +383,9 @@ final class ModelClient {
                 if (!(params instanceof Map)) {
                     throw new ModelException("模型工具参数结构无效。");
                 }
+                if (nativeWebAllowed && DeepSeekWebTools.isClientWebFunction(name)) {
+                    continue;
+                }
                 Map<String, Object> fn = new LinkedHashMap<String, Object>();
                 fn.put("name", name);
                 fn.put("description", desc);
@@ -345,6 +395,9 @@ final class ModelClient {
                 tool.put("function", fn);
                 oaTools.add(tool);
             }
+        }
+        if (nativeWebAllowed) {
+            DeepSeekWebTools.appendNativeTools(oaTools);
         }
 
         Map<String, Object> body = new LinkedHashMap<String, Object>();
@@ -389,6 +442,7 @@ final class ModelClient {
             throw new ModelException("尚未配置模型服务 API Key。");
         }
         Map<String, Object> body = buildOpenAiRequest(requestJson, config);
+        boolean nativeWebAllowed = DeepSeekWebTools.isAllowed(config);
         String endpoint = (String) body.remove("__endpoint");
         String bodyJson = MiniJson.stringify(body);
         byte[] bodyBytes = bodyJson.getBytes(StandardCharsets.UTF_8);
@@ -447,10 +501,13 @@ final class ModelClient {
             String lowerType = contentType == null ? "" : contentType.toLowerCase(java.util.Locale.ROOT);
             Response response;
             if (lowerType.contains("text/event-stream")) {
-                response = readSse(conn.getInputStream(), listener, token, code);
+                response = readSse(conn.getInputStream(), listener, token, code, nativeWebAllowed);
             } else {
                 InputStream in = conn.getInputStream();
-                String rawBody = readBoundedUtf8(in, MAX_NON_SSE_BYTES);
+                int maxNonSseBytes = nativeWebAllowed
+                        ? DeepSeekWebTools.MAX_NATIVE_WEB_NON_SSE_BYTES
+                        : MAX_NON_SSE_BYTES;
+                String rawBody = readBoundedUtf8(in, maxNonSseBytes);
                 if (rawBody == null) {
                     throw new ModelException("模型响应超过大小限制。");
                 }
@@ -458,9 +515,10 @@ final class ModelClient {
                 if (trimmedBody.startsWith("data:") || trimmedBody.startsWith("event:")
                         || trimmedBody.startsWith(":")) {
                     response = readSse(new java.io.ByteArrayInputStream(
-                            rawBody.getBytes(StandardCharsets.UTF_8)), listener, token, code);
+                            rawBody.getBytes(StandardCharsets.UTF_8)), listener, token, code,
+                            nativeWebAllowed);
                 } else {
-                    response = parseNonSse(rawBody, code);
+                    response = parseNonSse(rawBody, code, nativeWebAllowed);
                 }
             }
             return response;
@@ -600,7 +658,7 @@ final class ModelClient {
             String contentType = conn.getContentType();
             String lowerType = contentType == null ? "" : contentType.toLowerCase(java.util.Locale.ROOT);
             if (lowerType.contains("text/event-stream")) {
-                return readSse(conn.getInputStream(), null, token, code);
+                return readSse(conn.getInputStream(), null, token, code, false);
             }
             String rawBody = readBoundedUtf8(conn.getInputStream(), MAX_NON_SSE_BYTES);
             if (rawBody == null) {
@@ -610,7 +668,7 @@ final class ModelClient {
             if (trimmed.startsWith("data:") || trimmed.startsWith("event:")
                     || trimmed.startsWith(":")) {
                 return readSse(new java.io.ByteArrayInputStream(
-                        rawBody.getBytes(StandardCharsets.UTF_8)), null, token, code);
+                        rawBody.getBytes(StandardCharsets.UTF_8)), null, token, code, false);
             }
             return parseProbeResponse(rawBody, code);
         } catch (ModelException e) {
@@ -732,8 +790,8 @@ final class ModelClient {
     // SSE streaming
     // -------------------------------------------------------------------------
 
-    private Response readSse(InputStream in, final Listener listener, final CancelToken token,
-                             final int httpCode)
+    Response readSse(InputStream in, final Listener listener, final CancelToken token,
+                     final int httpCode, final boolean nativeWebAllowed)
             throws ModelException, CancelledException, IOException, MiniJson.JsonException {
         final StringBuilder text = new StringBuilder();
         final TreeMap<Integer, ToolCallAccum> calls = new TreeMap<Integer, ToolCallAccum>();
@@ -742,6 +800,12 @@ final class ModelClient {
         final String[] finishReason = new String[]{""};
         final boolean[] sawDone = new boolean[]{false};
         final ModelException[] streamError = new ModelException[1];
+        final DeepSeekWebTools.Collector webCollector = nativeWebAllowed
+                ? new DeepSeekWebTools.Collector()
+                : null;
+        final int maxLineChars = nativeWebAllowed
+                ? DeepSeekWebTools.MAX_NATIVE_WEB_LINE_CHARS
+                : MAX_LINE_CHARS;
 
         final SseParser.Sink sink = new SseParser.Sink() {
             @Override
@@ -756,7 +820,7 @@ final class ModelClient {
                 }
                 try {
                     applyStreamEvent(data, text, calls, usage, usageComplete, finishReason,
-                            listener, token, httpCode);
+                            webCollector, listener, token, httpCode);
                 } catch (ModelException e) {
                     streamError[0] = e;
                 } catch (CancelledException e) {
@@ -776,7 +840,7 @@ final class ModelClient {
             if (token != null && token.isCancelled()) {
                 throw new CancelledException();
             }
-            line = readLineBounded(reader);
+            line = readLineBounded(reader, maxLineChars);
             if (line == null) {
                 break;
             }
@@ -804,10 +868,11 @@ final class ModelClient {
         if (token != null && token.isCancelled()) {
             throw new CancelledException();
         }
-        return finalizeResponse(text.toString(), calls, usage, usageComplete, finishReason, httpCode);
+        return finalizeResponse(text.toString(), calls, usage, usageComplete, finishReason,
+                webCollector, httpCode);
     }
 
-    private static String readLineBounded(BufferedReader reader)
+    private static String readLineBounded(BufferedReader reader, int maxLineChars)
             throws IOException, ModelException {
         StringBuilder sb = new StringBuilder();
         int c;
@@ -818,7 +883,7 @@ final class ModelClient {
             if (ch == '\n') {
                 break;
             }
-            if (sb.length() >= MAX_LINE_CHARS) {
+            if (sb.length() >= maxLineChars) {
                 throw new ModelException("模型流式响应单行超过大小限制。");
             }
             sb.append(ch);
@@ -832,7 +897,9 @@ final class ModelClient {
     private static void applyStreamEvent(String data, StringBuilder text,
                                          TreeMap<Integer, ToolCallAccum> calls,
                                          int[] usage, boolean[] usageComplete,
-                                         String[] finishReason, Listener listener,
+                                         String[] finishReason,
+                                         DeepSeekWebTools.Collector webCollector,
+                                         Listener listener,
                                          CancelToken token, int httpCode)
             throws ModelException, CancelledException, MiniJson.JsonException {
         if (token != null && token.isCancelled()) {
@@ -853,6 +920,9 @@ final class ModelClient {
                 usage[1] = out.intValue();
                 usageComplete[0] = true;
             }
+            if (webCollector != null) {
+                webCollector.recordUsageServerToolUse(u.get("server_tool_use"));
+            }
         }
         Object choicesObj = obj.get("choices");
         if (!(choicesObj instanceof List) || ((List<?>) choicesObj).isEmpty()) {
@@ -867,6 +937,9 @@ final class ModelClient {
         if (fr instanceof String && !((String) fr).isEmpty()) {
             finishReason[0] = (String) fr;
         }
+        if (webCollector != null) {
+            webCollector.recordServerToolEvent(choice.get("server_tool_event"));
+        }
         Object deltaObj = choice.get("delta");
         if (!(deltaObj instanceof Map)) {
             deltaObj = choice.get("message");
@@ -875,6 +948,10 @@ final class ModelClient {
             return;
         }
         Map<?, ?> delta = (Map<?, ?>) deltaObj;
+        if (webCollector != null) {
+            webCollector.recordServerToolCalls(delta.get("server_tool_calls"));
+            webCollector.recordAnnotations(delta.get("annotations"));
+        }
         Object reasoning = delta.get("reasoning_content");
         if (reasoning instanceof String && listener != null) listener.onReasoning((String) reasoning);
         Object content = delta.get("content");
@@ -900,6 +977,11 @@ final class ModelClient {
                     throw new ModelException("模型返回的工具调用格式无效。");
                 }
                 Map<?, ?> tc = (Map<?, ?>) tcObj;
+                Object typeObj = tc.get("type");
+                if (typeObj instanceof String
+                        && DeepSeekWebTools.isReservedServerToolName((String) typeObj)) {
+                    continue;
+                }
                 Integer idxObj = asInt(tc.get("index"));
                 int index = idxObj == null ? calls.size() : idxObj.intValue();
                 if (index < 0 || index >= MAX_TOOL_CALLS) {
@@ -945,13 +1027,16 @@ final class ModelClient {
         }
     }
 
-    private static Response parseNonSse(String rawBody, int httpCode)
+    static Response parseNonSse(String rawBody, int httpCode, boolean nativeWebAllowed)
             throws ModelException, MiniJson.JsonException {
         StringBuilder text = new StringBuilder();
         TreeMap<Integer, ToolCallAccum> calls = new TreeMap<Integer, ToolCallAccum>();
         int[] usage = new int[]{0, 0};
         boolean[] usageComplete = new boolean[]{false};
         String[] finishReason = new String[]{""};
+        DeepSeekWebTools.Collector webCollector = nativeWebAllowed
+                ? new DeepSeekWebTools.Collector()
+                : null;
         Map<String, Object> obj;
         try {
             obj = MiniJson.parseObject(rawBody);
@@ -972,6 +1057,9 @@ final class ModelClient {
                 usage[1] = out.intValue();
                 usageComplete[0] = true;
             }
+            if (webCollector != null) {
+                webCollector.recordUsageServerToolUse(u.get("server_tool_use"));
+            }
         }
         Object choicesObj = obj.get("choices");
         if (choicesObj instanceof List && !((List<?>) choicesObj).isEmpty()) {
@@ -985,6 +1073,10 @@ final class ModelClient {
                 Object msgObj = choice.get("message");
                 if (msgObj instanceof Map) {
                     Map<?, ?> msg = (Map<?, ?>) msgObj;
+                    if (webCollector != null) {
+                        webCollector.recordServerToolCalls(msg.get("server_tool_calls"));
+                        webCollector.recordAnnotations(msg.get("annotations"));
+                    }
                     Object content = msg.get("content");
                     if (content instanceof String) {
                         text.append((String) content);
@@ -993,13 +1085,18 @@ final class ModelClient {
                     if (tcs instanceof List) {
                         int index = 0;
                         for (Object tcObj : (List<?>) tcs) {
-                            if (index >= MAX_TOOL_CALLS) {
-                                throw new ModelException("模型返回的工具调用数量超出限制。");
-                            }
                             if (!(tcObj instanceof Map)) {
                                 throw new ModelException("模型返回的工具调用格式无效。");
                             }
                             Map<?, ?> tc = (Map<?, ?>) tcObj;
+                            Object typeObj = tc.get("type");
+                            if (typeObj instanceof String
+                                    && DeepSeekWebTools.isReservedServerToolName((String) typeObj)) {
+                                continue;
+                            }
+                            if (index >= MAX_TOOL_CALLS) {
+                                throw new ModelException("模型返回的工具调用数量超出限制。");
+                            }
                             ToolCallAccum acc = new ToolCallAccum();
                             Object idObj = tc.get("id");
                             if (idObj instanceof String) {
@@ -1026,12 +1123,15 @@ final class ModelClient {
                 }
             }
         }
-        return finalizeResponse(text.toString(), calls, usage, usageComplete, finishReason, httpCode);
+        return finalizeResponse(text.toString(), calls, usage, usageComplete, finishReason,
+                webCollector, httpCode);
     }
 
     private static Response finalizeResponse(String text, TreeMap<Integer, ToolCallAccum> calls,
                                              int[] usage, boolean[] usageComplete,
-                                             String[] finishReason, int httpCode)
+                                             String[] finishReason,
+                                             DeepSeekWebTools.Collector webCollector,
+                                             int httpCode)
             throws ModelException {
         if (utf8Length(text) > MAX_RESPONSE_TEXT_BYTES) {
             throw new ModelException("模型输出文本超过 64 KiB 限制。");
@@ -1041,7 +1141,8 @@ final class ModelClient {
         for (ToolCallAccum acc : calls.values()) {
             seq++;
             String name = acc.name == null ? "" : acc.name.trim();
-            if (!name.matches(TOOL_NAME_PATTERN)) {
+            if (!name.matches(TOOL_NAME_PATTERN)
+                    || DeepSeekWebTools.isReservedServerToolName(name)) {
                 throw new ModelException("模型返回的工具名称无效。");
             }
             String id = acc.id == null || acc.id.trim().isEmpty() ? "call_" + seq : acc.id.trim();
@@ -1064,9 +1165,19 @@ final class ModelClient {
             toolCalls.add(new ToolCall(id, name, MiniJson.stringify(parsed)));
         }
         if (text.trim().isEmpty() && toolCalls.isEmpty()) {
+            if ("content_filter".equals(finishReason[0])) {
+                throw new ModelException("模型服务触发内容安全限制，未返回回答（HTTP " + httpCode + "）。");
+            }
             throw new ModelException("模型返回了空响应（HTTP " + httpCode + "）。");
         }
-        return new Response(text, toolCalls, usage[0], usage[1], usageComplete[0], finishReason[0]);
+        List<DeepSeekWebTools.Source> sources = webCollector == null
+                ? Collections.<DeepSeekWebTools.Source>emptyList()
+                : webCollector.buildSources();
+        DeepSeekWebTools.ServerWebStats serverWeb = webCollector == null
+                ? null
+                : webCollector.buildStats();
+        return new Response(text, toolCalls, usage[0], usage[1], usageComplete[0],
+                finishReason[0], sources, serverWeb);
     }
 
     private static Integer asInt(Object value) {

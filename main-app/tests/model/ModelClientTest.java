@@ -57,6 +57,9 @@ public final class ModelClientTest {
         testSseParser();
         testMiniJson();
         testRequestValidation();
+        testDeepSeekNativeWebGuardAndRequestBuilding();
+        testDeepSeekNativeWebSseFixtures();
+        testDeepSeekNativeWebNonStreamFixtures();
 
         SSLContext serverCtx = buildServerContext(ksPath, ksPass);
         SSLSocketFactory clientFactory = buildClientFactory(ksPath, ksPass);
@@ -77,6 +80,7 @@ public final class ModelClientTest {
             testErrorStatusMapping(port, clientFactory);
             testContentTypeSniffing(port, clientFactory);
             testProbeConnection(port, clientFactory, server);
+            testDeepSeekNativeWebGuardAndProbeOverHttps(port, clientFactory, server);
         } finally {
             server.stop();
         }
@@ -640,6 +644,469 @@ public final class ModelClientTest {
     }
 
     // ---------------------------------------------------------------------
+    // DeepSeek native server web_search + read_url regression tests
+    // ---------------------------------------------------------------------
+
+    private static String requestWithMixedWebAndLocalTools(String extra) {
+        return "{\"messages\":[{\"role\":\"user\",\"content\":\"查一下 https://example.org 的更新\"}],"
+                + "\"tools\":["
+                + "{\"name\":\"get_local_hour\",\"description\":\"clock\",\"parameters\":{\"type\":\"object\",\"properties\":{}}},"
+                + "{\"name\":\"web_search\",\"description\":\"client search\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}},"
+                + "{\"name\":\"web_fetch\",\"description\":\"client fetch\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}}}},"
+                + "{\"name\":\"download_file\",\"description\":\"client download\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}},"
+                + "{\"name\":\"read_file\",\"description\":\"workspace read\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}"
+                + "]"
+                + (extra == null ? "" : "," + extra)
+                + "}";
+    }
+
+    private static List<String> toolSummaryList(Map<String, Object> body) {
+        List<String> out = new ArrayList<String>();
+        Object toolsObj = body.get("tools");
+        if (!(toolsObj instanceof List)) {
+            return out;
+        }
+        for (Object item : (List<?>) toolsObj) {
+            Map<?, ?> t = (Map<?, ?>) item;
+            String type = String.valueOf(t.get("type"));
+            if ("function".equals(type)) {
+                Map<?, ?> fn = (Map<?, ?>) t.get("function");
+                out.add("fn:" + fn.get("name"));
+            } else {
+                out.add("type:" + type + ":" + t.size());
+            }
+        }
+        return out;
+    }
+
+    private static void testDeepSeekNativeWebGuardAndRequestBuilding() throws Exception {
+        // Existing constructors default nativeWeb to false.
+        ModelClient.Config legacy3 = new ModelClient.Config("https://api.deepseek.com", "deepseek-flash", 512);
+        ModelClient.Config legacy4 = new ModelClient.Config("https://api.deepseek.com/v1", "deepseek-flash", 512, null);
+        check(!legacy3.nativeWeb && !DeepSeekWebTools.isAllowed(legacy3), "3-arg Config defaults nativeWeb=false");
+        check(!legacy4.nativeWeb && !DeepSeekWebTools.isAllowed(legacy4), "4-arg Config defaults nativeWeb=false");
+
+        // All exact allowed DeepSeek endpoints with model deepseek-flash.
+        String[] allowedUrls = new String[] {
+                "https://api.deepseek.com",
+                "https://api.deepseek.com/",
+                "https://api.deepseek.com:443",
+                "https://api.deepseek.com:443/",
+                "https://API.DEEPSEEK.COM",
+                "https://api.deepseek.com/v1",
+                "https://api.deepseek.com/v1/",
+                "https://api.deepseek.com:443/v1",
+                "https://api.deepseek.com/chat/completions",
+                "https://api.deepseek.com/v1/chat/completions",
+                "https://api.deepseek.com:443/v1/chat/completions/"
+        };
+        for (String url : allowedUrls) {
+            ModelClient.Config cfg = new ModelClient.Config(url, "deepseek-flash", 512, null, true);
+            check(DeepSeekWebTools.isAllowed(cfg), "allow exact deepseek endpoint: " + url);
+            Map<String, Object> body = ModelClient.buildOpenAiRequest(
+                    requestWithMixedWebAndLocalTools(null), cfg);
+            List<String> tools = toolSummaryList(body);
+            check(tools.equals(Arrays.asList(
+                    "fn:get_local_hour",
+                    "fn:read_file",
+                    "type:deepseek_web_search:1",
+                    "type:deepseek_read_url:1")),
+                    "native mode filters client web tools and keeps local tools for " + url + ": " + tools);
+            check("auto".equals(body.get("tool_choice")), "tool_choice stays auto");
+        }
+
+        // Empty tools list still receives native server tools when allowed.
+        ModelClient.Config allowedCfg = new ModelClient.Config(
+                "https://api.deepseek.com/v1", " deepseek-flash ", 512, null, true);
+        Map<String, Object> noClientToolsBody = ModelClient.buildOpenAiRequest(
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", allowedCfg);
+        check(toolSummaryList(noClientToolsBody).equals(Arrays.asList(
+                "type:deepseek_web_search:1",
+                "type:deepseek_read_url:1")),
+                "native tools appended even when request omits client tools");
+
+        // Guard rejections: wrong host, port, path, scheme, or model.
+        String[][] blockedTargets = new String[][] {
+                {"https://api.deepseek.com.evil.com", "deepseek-flash"},
+                {"https://sub.api.deepseek.com", "deepseek-flash"},
+                {"https://api.openai.com/v1", "deepseek-flash"},
+                {"https://api.deepseek.com:8443", "deepseek-flash"},
+                {"https://api.deepseek.com:444/v1", "deepseek-flash"},
+                {"https://api.deepseek.com/beta", "deepseek-flash"},
+                {"https://api.deepseek.com/beta/chat/completions", "deepseek-flash"},
+                {"https://api.deepseek.com/anthropic/v1", "deepseek-flash"},
+                {"https://api.deepseek.com/v2", "deepseek-flash"},
+                {"https://api.deepseek.com/V1", "deepseek-flash"},
+                {"https://api.deepseek.com//v1", "deepseek-flash"},
+                {"https://api.deepseek.com/v1//", "deepseek-flash"},
+                {"https://api.deepseek.com/v1/extra", "deepseek-flash"},
+                {"http://api.deepseek.com", "deepseek-flash"},
+                {"https://user:pass@api.deepseek.com/v1", "deepseek-flash"},
+                {"https://api.deepseek.com/v1?x=1", "deepseek-flash"},
+                {"https://api.deepseek.com/v1#frag", "deepseek-flash"},
+                {"https://api.deepseek.com", "deepseek-chat"},
+                {"https://api.deepseek.com/v1", "deepseek-reasoner"},
+                {"https://api.deepseek.com", "DeepSeek-Flash"},
+                {"https://api.deepseek.com", "deepseek-flash-2"},
+                {"https://api.deepseek.com", ""}
+        };
+        for (String[] target : blockedTargets) {
+            ModelClient.Config blocked = new ModelClient.Config(target[0], target[1], 512, null, true);
+            check(!DeepSeekWebTools.isAllowed(blocked),
+                    "guard must block " + target[0] + " / " + target[1]);
+        }
+
+        // Valid non-DeepSeek endpoint/model with nativeWeb=true: no server tools injected, client web tools kept.
+        ModelClient.Config wrongModelCfg = new ModelClient.Config(
+                "https://api.deepseek.com/v1", "deepseek-chat", 512, null, true);
+        Map<String, Object> wrongModelBody = ModelClient.buildOpenAiRequest(
+                requestWithMixedWebAndLocalTools(null), wrongModelCfg);
+        check(toolSummaryList(wrongModelBody).equals(Arrays.asList(
+                "fn:get_local_hour", "fn:web_search", "fn:web_fetch", "fn:download_file", "fn:read_file")),
+                "guarded-out config never adds server tools or strips client web tools");
+
+        // JS cannot enable nativeWeb or inject server options/tools when config disables it.
+        String jsSpoofReq = requestWithMixedWebAndLocalTools(
+                "\"nativeWeb\":true,\"web_search_options\":{\"search_context_size\":\"high\"},"
+                        + "\"safety_check\":{\"level\":\"low\"},\"title\":true,"
+                        + "\"tool_choice\":{\"type\":\"deepseek_web_search\"}");
+        Map<String, Object> spoofBody = ModelClient.buildOpenAiRequest(jsSpoofReq, legacy3);
+        check(!spoofBody.containsKey("nativeWeb")
+                && !spoofBody.containsKey("web_search_options")
+                && !spoofBody.containsKey("safety_check")
+                && !spoofBody.containsKey("title"),
+                "JS cannot inject top-level DeepSeek server options");
+        check("auto".equals(spoofBody.get("tool_choice")), "JS cannot override tool_choice");
+        check(toolSummaryList(spoofBody).equals(Arrays.asList(
+                "fn:get_local_hour", "fn:web_search", "fn:web_fetch", "fn:download_file", "fn:read_file")),
+                "JS cannot enable native web tools when config.nativeWeb=false");
+
+        // JS cannot inject raw server tool objects or reserved server tool names in tools or history.
+        String[] jsInjections = new String[] {
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"deepseek_web_search\"}]}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"deepseek_read_url\"}]}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"deepseek_web_search\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}}]}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"deepseek_read_url\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}}]}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"\",\"toolCalls\":[{\"id\":\"c1\",\"name\":\"deepseek_web_search\",\"args\":{}}]}]}"
+        };
+        for (String bad : jsInjections) {
+            boolean rejected = false;
+            try {
+                ModelClient.buildOpenAiRequest(bad, legacy3);
+            } catch (ModelClient.ModelException e) {
+                rejected = true;
+            }
+            check(rejected, "reject JS server-tool injection: " + bad);
+        }
+
+        // Probe must never leak native web tools even for exact DeepSeek config with nativeWeb=true.
+        Map<String, Object> probeBuilt = MiniJson.parseObject(ModelClient.buildProbeRequestJson(allowedCfg));
+        check(!probeBuilt.containsKey("tools") && !probeBuilt.containsKey("tool_choice"),
+                "probe request never includes native web tools");
+        check(Boolean.FALSE.equals(probeBuilt.get("stream")), "probe stays non-streaming");
+        pass("DeepSeek native web guard, client-web filtering, JS injection defense, and probe isolation");
+    }
+
+    private static void testDeepSeekNativeWebSseFixtures() throws Exception {
+        ModelClient client = new ModelClient();
+        String realisticSse = ""
+                + "data: {\"id\":\"ds-web-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"先读链接再查背景。\"}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"server_tool_event\":{\"type\":\"step_reasoning_done\",\"step\":0}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"server_tool_event\":{\"type\":\"call_started\",\"step\":0,\"call\":{\"index\":0,\"id\":\"srvtoolu_rl_00_a1\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://example.org/post\"}}}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"server_tool_event\":{\"type\":\"call_started\",\"step\":0,\"call\":{\"index\":1,\"id\":\"srvtoolu_rl_00_b2\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://blocked.example.org/private\"}}}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"server_tool_event\":{\"type\":\"call_completed\",\"step\":0,\"call\":{\"index\":0,\"id\":\"srvtoolu_rl_00_a1\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://example.org/post\"},\"status\":\"completed\",\"page\":{\"url\":\"https://example.org/post\",\"title\":\"Post Overview\",\"published_at\":\"2026-01-02\"}}}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"server_tool_event\":{\"type\":\"call_completed\",\"step\":0,\"call\":{\"index\":1,\"id\":\"srvtoolu_rl_00_b2\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://blocked.example.org/private\"},\"status\":\"failed\",\"page\":{\"url\":\"https://blocked.example.org/private\",\"title\":\"Should Not Show\"},\"error\":{\"code\":\"url_not_accessible\"}}}}]}\n\n"
+                + ": keep-alive\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"继续搜索。\"}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"server_tool_event\":{\"type\":\"step_reasoning_done\",\"step\":1}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"server_tool_event\":{\"type\":\"call_started\",\"step\":1,\"call\":{\"index\":0,\"id\":\"srvtoolu_s_01_c3\",\"type\":\"deepseek_web_search\",\"kind\":\"deep_search\",\"action\":{\"type\":\"search\",\"queries\":[\"DeepSeek V4.1\"]}}}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"server_tool_event\":{\"type\":\"call_completed\",\"step\":1,\"call\":{\"index\":0,\"id\":\"srvtoolu_s_01_c3\",\"type\":\"deepseek_web_search\",\"kind\":\"deep_search\",\"action\":{\"type\":\"search\",\"queries\":[\"DeepSeek V4.1\"]},\"status\":\"completed\",\"sources\":[{\"type\":\"url\",\"url\":\"https://news.example.org/uncited\",\"title\":\"Uncited Result\",\"snippet\":\"RAW_SNIPPET_DO_NOT_LEAK\",\"site_icon\":\"https://cdn.deepseek.com/icon\"},{\"type\":\"url\",\"url\":\"https://docs.example.org/release\",\"title\":\"Release Notes Official\",\"snippet\":\"RAW_SNIPPET_2\"},{\"type\":\"url\",\"url\":\"http://insecure.example.org/a\",\"title\":\"HTTP Bad\"}]}}}]} \n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"根据官方发布说明，\"}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"更新包含联网工具。\"}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{\"annotations\":["
+                + "{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://docs.example.org/release#top\",\"title\":\"https://docs.example.org/release#top\",\"start_index\":0,\"end_index\":8}},"
+                + "{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"http://insecure.example.org/cited\",\"title\":\"Bad HTTP\",\"start_index\":8,\"end_index\":10}},"
+                + "{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"javascript:alert(1)\",\"title\":\"XSS\",\"start_index\":10,\"end_index\":12}},"
+                + "{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://127.0.0.1/secret\",\"title\":\"Loopback\",\"start_index\":12,\"end_index\":14}},"
+                + "{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://docs.example.org/release\",\"title\":\"Duplicate\",\"start_index\":14,\"end_index\":16}}"
+                + "],\"server_tool_calls\":["
+                + "{\"index\":0,\"reasoning_content\":\"先读链接再查背景。\",\"calls\":["
+                + "{\"index\":0,\"id\":\"srvtoolu_rl_00_a1\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://example.org/post\"},\"status\":\"completed\",\"page\":{\"url\":\"https://example.org/post\",\"title\":\"Post Overview\",\"published_at\":\"2026-01-02\"},\"signature\":\"SECRET_SIG_BASE64_DO_NOT_LEAK\"},"
+                + "{\"index\":1,\"id\":\"srvtoolu_rl_00_b2\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://blocked.example.org/private\"},\"status\":\"failed\",\"error\":{\"code\":\"url_not_accessible\"}}"
+                + "]},"
+                + "{\"index\":1,\"reasoning_content\":\"继续搜索。\",\"calls\":["
+                + "{\"index\":0,\"id\":\"srvtoolu_s_01_c3\",\"type\":\"deepseek_web_search\",\"kind\":\"deep_search\",\"action\":{\"type\":\"search\",\"queries\":[\"DeepSeek V4.1\"]},\"status\":\"completed\",\"sources\":[{\"type\":\"url\",\"url\":\"https://news.example.org/uncited\",\"title\":\"Uncited Result\",\"encrypted_content\":\"ENC_DO_NOT_LEAK\",\"snippet\":\"RAW_SNIPPET_DO_NOT_LEAK\"},{\"type\":\"url\",\"url\":\"https://docs.example.org/release\",\"title\":\"Release Notes Official\"}]}"
+                + "]}"
+                + "]}}]}\n\n"
+                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":88,\"server_tool_use\":{\"tool_search\":1,\"tool_fetch\":2,\"tool_image_search\":0}}}\n\n"
+                + "data: [DONE]\n\n";
+
+        final StringBuilder deltas = new StringBuilder();
+        final StringBuilder reasoning = new StringBuilder();
+        ModelClient.Response resp = client.readSse(
+                new java.io.ByteArrayInputStream(realisticSse.getBytes(StandardCharsets.UTF_8)),
+                new ModelClient.Listener() {
+                    @Override
+                    public void onDelta(String text) {
+                        deltas.append(text);
+                    }
+
+                    @Override
+                    public void onReasoning(String text) {
+                        reasoning.append(text);
+                    }
+                }, null, 200, true);
+
+        check("根据官方发布说明，更新包含联网工具。".equals(resp.text), "SSE text assembled");
+        check(resp.text.equals(deltas.toString()), "SSE deltas delivered");
+        check("先读链接再查背景。继续搜索。".equals(reasoning.toString()), "SSE reasoning delivered");
+        check(resp.toolCalls.isEmpty(), "server tool calls never fed as client toolCalls");
+        check(resp.inputTokens == 1200 && resp.outputTokens == 88 && resp.usageComplete, "SSE usage parsed");
+        check(resp.serverWeb != null, "serverWeb metadata present");
+        check(resp.serverWeb.search == 1 && resp.serverWeb.fetch == 2 && resp.serverWeb.failed == 1,
+                "deduplicated serverWeb counts search=1 fetch=2 failed=1, got "
+                        + resp.serverWeb.search + "/" + resp.serverWeb.fetch + "/" + resp.serverWeb.failed);
+
+        // Actual citation prioritized first, title enriched from sources, HTTP/JS/IP/failed excluded.
+        check(resp.sources.size() == 3, "3 valid HTTPS sources expected, got " + resp.sources.size());
+        check("https://docs.example.org/release".equals(resp.sources.get(0).url),
+                "cited URL prioritized first: " + resp.sources.get(0).url);
+        check("Release Notes Official".equals(resp.sources.get(0).title),
+                "URL-only citation title enriched from sources: " + resp.sources.get(0).title);
+        check("https://example.org/post".equals(resp.sources.get(1).url)
+                && "Post Overview".equals(resp.sources.get(1).title),
+                "read_link page follows citation");
+        check("https://news.example.org/uncited".equals(resp.sources.get(2).url),
+                "uncited search result follows page");
+
+        String jsJson = resp.toJsJson();
+        check(!jsJson.contains("SECRET_SIG_BASE64_DO_NOT_LEAK")
+                && !jsJson.contains("RAW_SNIPPET_DO_NOT_LEAK")
+                && !jsJson.contains("ENC_DO_NOT_LEAK")
+                && !jsJson.contains("signature")
+                && !jsJson.contains("server_tool_calls")
+                && !jsJson.contains("server_tool_event")
+                && !jsJson.contains("annotations")
+                && !jsJson.contains("site_icon")
+                && !jsJson.contains("url_not_accessible")
+                && !jsJson.contains("insecure.example.org")
+                && !jsJson.contains("javascript:")
+                && !jsJson.contains("127.0.0.1")
+                && !jsJson.contains("blocked.example.org"),
+                "toJsJson leaks zero signatures, raw metadata, failed pages, or non-HTTPS URLs");
+
+        Map<String, Object> parsedJs = MiniJson.parseObject(jsJson);
+        List<?> jsSources = (List<?>) parsedJs.get("sources");
+        check(jsSources.size() == 3, "jsJson sources length");
+        for (Object sObj : jsSources) {
+            Map<?, ?> s = (Map<?, ?>) sObj;
+            check(s.size() == 2 && s.containsKey("url") && s.containsKey("title"),
+                    "each source has only url and title keys");
+        }
+        Map<?, ?> jsServerWeb = (Map<?, ?>) parsedJs.get("serverWeb");
+        check(((Number) jsServerWeb.get("search")).intValue() == 1
+                && ((Number) jsServerWeb.get("fetch")).intValue() == 2
+                && ((Number) jsServerWeb.get("failed")).intValue() == 1,
+                "jsJson serverWeb counts match");
+
+        // Same SSE with nativeWebAllowed=false must not leak sources or serverWeb.
+        ModelClient.Response disabledResp = client.readSse(
+                new java.io.ByteArrayInputStream(realisticSse.getBytes(StandardCharsets.UTF_8)),
+                null, null, 200, false);
+        check(disabledResp.sources.isEmpty() && disabledResp.serverWeb == null,
+                "nativeWebAllowed=false suppresses sources/serverWeb");
+        Map<String, Object> disabledJs = MiniJson.parseObject(disabledResp.toJsJson());
+        check(!disabledJs.containsKey("sources") && !disabledJs.containsKey("serverWeb"),
+                "disabled toJsJson has no sources or serverWeb keys");
+
+        // Unfinished call_started counts as failed when stream ends without call_completed.
+        String unfinishedSse = ""
+                + "data: {\"choices\":[{\"index\":0,\"server_tool_event\":{\"type\":\"call_started\",\"step\":0,\"call\":{\"index\":0,\"id\":\"srvtoolu_ds_00_open\",\"type\":\"deepseek_web_search\",\"kind\":\"deep_search\",\"action\":{\"type\":\"open_page\",\"url\":\"https://example.org/slow\"}}}}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"未能打开页面。\"},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        ModelClient.Response unfinishedResp = client.readSse(
+                new java.io.ByteArrayInputStream(unfinishedSse.getBytes(StandardCharsets.UTF_8)),
+                null, null, 200, true);
+        check(unfinishedResp.serverWeb != null
+                && unfinishedResp.serverWeb.search == 0
+                && unfinishedResp.serverWeb.fetch == 1
+                && unfinishedResp.serverWeb.failed == 1,
+                "uncompleted call_started counts as failed fetch");
+
+        // Server tool calls + real client function call in same response: only client function enters toolCalls.
+        String mixedCallsSse = ""
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_local_1\",\"type\":\"function\",\"function\":{\"name\":\"get_local_hour\",\"arguments\":\"{}\"}}],\"server_tool_calls\":[{\"index\":0,\"calls\":[{\"index\":0,\"id\":\"srvtoolu_s_1\",\"type\":\"deepseek_web_search\",\"kind\":\"search\",\"action\":{\"type\":\"search\",\"queries\":[\"time\"]},\"status\":\"completed\",\"sources\":[{\"type\":\"url\",\"url\":\"https://time.example.org/\",\"title\":\"Time\"}]}]}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        ModelClient.Response mixedResp = client.readSse(
+                new java.io.ByteArrayInputStream(mixedCallsSse.getBytes(StandardCharsets.UTF_8)),
+                null, null, 200, true);
+        check(mixedResp.toolCalls.size() == 1 && "get_local_hour".equals(mixedResp.toolCalls.get(0).name),
+                "real client function tool call preserved alongside server_tool_calls");
+        check(mixedResp.serverWeb != null && mixedResp.serverWeb.search == 1,
+                "server_tool_calls recorded separately from client toolCalls");
+
+        // Large final SSE chunk (>64 KiB encrypted signature) accepted in native web mode, rejected in normal mode.
+        String bigSig = repeat("A", 80 * 1024);
+        String bigSigSse = ""
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"摘要完成。\",\"server_tool_calls\":[{\"index\":0,\"calls\":[{\"index\":0,\"id\":\"srvtoolu_rl_big\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://example.org/long\"},\"status\":\"completed\",\"page\":{\"url\":\"https://example.org/long\",\"title\":\"Long Article\"},\"signature\":\"" + bigSig + "\"}]}]},\"finish_reason\":\"stop\"}]}\n\n"
+                + "data: [DONE]\n\n";
+        ModelClient.Response bigSigResp = client.readSse(
+                new java.io.ByteArrayInputStream(bigSigSse.getBytes(StandardCharsets.UTF_8)),
+                null, null, 200, true);
+        check("摘要完成。".equals(bigSigResp.text) && bigSigResp.sources.size() == 1
+                && !bigSigResp.toJsJson().contains("AAAA"),
+                "large native-web final SSE line parsed without leaking signature");
+        boolean normalLineLimitRejected = false;
+        try {
+            client.readSse(new java.io.ByteArrayInputStream(bigSigSse.getBytes(StandardCharsets.UTF_8)),
+                    null, null, 200, false);
+        } catch (ModelClient.ModelException e) {
+            normalLineLimitRejected = true;
+        }
+        check(normalLineLimitRejected, "non-native mode preserves 64 KiB single-line SSE cap");
+
+        // content_filter empty response maps to safe Chinese error without leaking signature.
+        String filterSse = ""
+                + "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"content_filter\",\"delta\":{\"content\":\"\",\"server_tool_calls\":[{\"index\":0,\"calls\":[{\"index\":0,\"id\":\"srvtoolu_rl_f\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://example.org/x\"},\"status\":\"completed\",\"signature\":\"SECRET_FILTER_SIG\"}]}]}}]}\n\n"
+                + "data: [DONE]\n\n";
+        boolean filterRejected = false;
+        String filterMsg = "";
+        try {
+            client.readSse(new java.io.ByteArrayInputStream(filterSse.getBytes(StandardCharsets.UTF_8)),
+                    null, null, 200, true);
+        } catch (ModelClient.ModelException e) {
+            filterRejected = true;
+            filterMsg = e.userMessage;
+        }
+        check(filterRejected && filterMsg.contains("HTTP 200") && filterMsg.contains("内容安全")
+                && !filterMsg.contains("SECRET_FILTER_SIG"),
+                "content_filter returns safe Chinese error without leaking signature: " + filterMsg);
+
+        pass("DeepSeek native web SSE fixtures: server_tool_event, server_tool_calls, citations, stats, limits");
+    }
+
+    private static void testDeepSeekNativeWebNonStreamFixtures() throws Exception {
+        // Leading keep-alive newlines before JSON as documented by DeepSeek.
+        String nonStreamBody = "\n\n\n{"
+                + "\"id\":\"ds-ns-1\","
+                + "\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{"
+                + "\"role\":\"assistant\","
+                + "\"reasoning_content\":\"资料够了\","
+                + "\"content\":\"冰岛人口约为 39.4 万。\","
+                + "\"annotations\":["
+                + "{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://wallstreetcn.com/livenews/3197120\",\"title\":\"冰岛统计局预测\\n换行\\u200B测试\",\"start_index\":0,\"end_index\":10}},"
+                + "{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://user:pass@evil.example.org/a\",\"title\":\"UserInfo Bad\",\"start_index\":10,\"end_index\":12}}"
+                + "],"
+                + "\"server_tool_calls\":["
+                + "{\"index\":0,\"reasoning_content\":\"\",\"calls\":["
+                + "{\"index\":0,\"id\":\"srvtoolu_s_00_1\",\"type\":\"deepseek_web_search\",\"kind\":\"search\",\"action\":{\"type\":\"search\",\"queries\":[\"Iceland population\"]},\"status\":\"completed\",\"sources\":["
+                + "{\"type\":\"url\",\"url\":\"https://www.huaon.com/channel/globaldata/1112834.html\",\"title\":\"2024年冰岛人口总数\",\"snippet\":\"RAW_SNIPPET\",\"site_name\":\"华经情报网\"},"
+                + "{\"type\":\"url\",\"url\":\"https://wallstreetcn.com/livenews/3197120\",\"title\":\"Fallback Title\"}"
+                + "]},"
+                + "{\"index\":1,\"id\":\"srvtoolu_ds_00_2\",\"type\":\"deepseek_web_search\",\"kind\":\"deep_search\",\"action\":{\"type\":\"find_in_page\",\"url\":\"https://en.tokyotower.co.jp/company/\",\"pattern\":\"333\"},\"status\":\"completed\",\"page\":{\"url\":\"https://en.tokyotower.co.jp/company/\",\"title\":null,\"published_at\":null}},"
+                + "{\"index\":2,\"id\":\"srvtoolu_rl_00_3\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://example.org/doc\"},\"status\":\"completed\",\"page\":{\"url\":\"https://example.org/doc\",\"title\":\"Doc Page\",\"published_at\":\"2026-01-02\"},\"signature\":\"NONSTREAM_SECRET_SIG\"}"
+                + "]}"
+                + "]"
+                + "}}],"
+                + "\"usage\":{\"prompt_tokens\":1905,\"completion_tokens\":72,\"server_tool_use\":{\"tool_search\":2,\"tool_fetch\":2,\"tool_image_search\":0}}"
+                + "}";
+
+        ModelClient.Response resp = ModelClient.parseNonSse(nonStreamBody, 200, true);
+        check("冰岛人口约为 39.4 万。".equals(resp.text), "non-stream text parsed with leading newlines");
+        check(resp.toolCalls.isEmpty(), "non-stream server calls not in toolCalls");
+        check(resp.serverWeb != null && resp.serverWeb.search == 1 && resp.serverWeb.fetch == 2
+                && resp.serverWeb.failed == 0,
+                "non-stream serverWeb counts: search=1 fetch=2 failed=0");
+        check(resp.sources.size() == 4, "4 valid HTTPS sources expected, got " + resp.sources.size());
+        check("https://wallstreetcn.com/livenews/3197120".equals(resp.sources.get(0).url),
+                "cited source prioritized first");
+        check("冰岛统计局预测 换行测试".equals(resp.sources.get(0).title),
+                "citation title strips invisible format chars and collapses newlines: " + resp.sources.get(0).title);
+        check("https://en.tokyotower.co.jp/company/".equals(resp.sources.get(1).url)
+                && "en.tokyotower.co.jp".equals(resp.sources.get(1).title),
+                "null title falls back to host: " + resp.sources.get(1).title);
+        check("https://example.org/doc".equals(resp.sources.get(2).url)
+                && "Doc Page".equals(resp.sources.get(2).title),
+                "read_link page included");
+        check("https://www.huaon.com/channel/globaldata/1112834.html".equals(resp.sources.get(3).url),
+                "search result included after citations and pages");
+        String jsJson = resp.toJsJson();
+        check(!jsJson.contains("NONSTREAM_SECRET_SIG") && !jsJson.contains("RAW_SNIPPET")
+                && !jsJson.contains("user:pass"),
+                "non-stream toJsJson never leaks signature, snippet, or userinfo URL");
+
+        // Disabled mode ignores server_tool_calls/annotations in non-stream too.
+        ModelClient.Response disabledResp = ModelClient.parseNonSse(nonStreamBody, 200, false);
+        check(disabledResp.sources.isEmpty() && disabledResp.serverWeb == null,
+                "non-stream nativeWebAllowed=false suppresses sources/serverWeb");
+
+        // Fallback to usage.server_tool_use when server_tool_calls is omitted.
+        String usageOnly = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}],"
+                + "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"server_tool_use\":{\"tool_search\":1,\"tool_fetch\":2,\"tool_image_search\":1}}}";
+        ModelClient.Response usageResp = ModelClient.parseNonSse(usageOnly, 200, true);
+        check(usageResp.serverWeb != null && usageResp.serverWeb.search == 2
+                && usageResp.serverWeb.fetch == 2 && usageResp.serverWeb.failed == 0,
+                "usage.server_tool_use fallback counts image_search into search");
+
+        // MAX_SOURCES cap preserves actual citations first even when many search results exist.
+        StringBuilder manySources = new StringBuilder();
+        for (int i = 0; i < 25; i++) {
+            if (i > 0) manySources.append(',');
+            manySources.append("{\"type\":\"url\",\"url\":\"https://search").append(i)
+                    .append(".example.org/p\",\"title\":\"S").append(i).append("\"}");
+        }
+        String cappedBody = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\","
+                + "\"annotations\":["
+                + "{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://cited-a.example.org/1\",\"title\":\"Cited A\"}},"
+                + "{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://cited-b.example.org/2\",\"title\":\"Cited B\"}}"
+                + "],\"server_tool_calls\":[{\"index\":0,\"calls\":[{\"index\":0,\"id\":\"srv_cap\",\"type\":\"deepseek_web_search\",\"kind\":\"search\",\"action\":{\"type\":\"search\",\"queries\":[\"q\"]},\"status\":\"completed\",\"sources\":["
+                + manySources.toString()
+                + "]}]}]}}]}";
+        ModelClient.Response cappedResp = ModelClient.parseNonSse(cappedBody, 200, true);
+        check(cappedResp.sources.size() == DeepSeekWebTools.MAX_SOURCES,
+                "sources capped at MAX_SOURCES=" + DeepSeekWebTools.MAX_SOURCES);
+        check("https://cited-a.example.org/1".equals(cappedResp.sources.get(0).url)
+                && "https://cited-b.example.org/2".equals(cappedResp.sources.get(1).url),
+                "citations never evicted by uncited search results");
+
+        pass("DeepSeek native web non-stream fixtures, usage fallback, title sanitization, and MAX_SOURCES cap");
+    }
+
+    private static void testDeepSeekNativeWebGuardAndProbeOverHttps(int port, SSLSocketFactory factory,
+                                                                    TestServer server) throws Exception {
+        ModelClient client = new ModelClient(factory, null, 5000, 10000);
+        // Local HTTPS endpoint with nativeWeb=true must be blocked by the api.deepseek.com guard.
+        ModelClient.Config localCfg = new ModelClient.Config(
+                "https://localhost:" + port + "/nativeweb-guard", "deepseek-flash", 256, null, true);
+        ModelClient.Response resp = client.request(
+                localCfg, requestWithMixedWebAndLocalTools(null), "test-key-123", null, null);
+        Map<String, Object> sent = MiniJson.parseObject(TestServer.lastNativeGuardBody.get());
+        List<String> sentTools = toolSummaryList(sent);
+        check(sentTools.equals(Arrays.asList(
+                "fn:get_local_hour", "fn:web_search", "fn:web_fetch", "fn:download_file", "fn:read_file")),
+                "localhost endpoint never receives native server tools or client-web stripping: " + sentTools);
+        check("guarded reply".equals(resp.text), "guarded HTTPS reply text");
+        check(resp.sources.isEmpty() && resp.serverWeb == null,
+                "guarded HTTPS reply ignores server_tool_calls and annotations");
+        check(!resp.toJsJson().contains("sources") && !resp.toJsJson().contains("serverWeb")
+                && !resp.toJsJson().contains("LOCAL_SIG"),
+                "guarded HTTPS toJsJson has zero native web leakage");
+
+        // Probe with nativeWeb=true over HTTPS must send zero tools and leak zero serverWeb/sources.
+        int probeBefore = TestServer.probeRequestCount.get();
+        ModelClient.Response probeResp = client.probe(
+                new ModelClient.Config("https://localhost:" + port + "/probe", "deepseek-flash", 256, null, true),
+                "probe-secret-key", null);
+        check(TestServer.probeRequestCount.get() == probeBefore + 1, "probe issued once");
+        Map<String, Object> probeSent = MiniJson.parseObject(TestServer.lastProbeBody.get());
+        check(!probeSent.containsKey("tools") && !probeSent.containsKey("tool_choice"),
+                "HTTPS probe with nativeWeb=true sends no tools");
+        check(probeResp.sources.isEmpty() && probeResp.serverWeb == null,
+                "HTTPS probe response has no sources or serverWeb");
+        pass("HTTPS end-to-end guard blocks non-DeepSeek host and isolates probe");
+    }
+
+    // ---------------------------------------------------------------------
 
     private static SSLContext buildServerContext(String path, String pass) throws Exception {
         KeyStore ks = KeyStore.getInstance("PKCS12");
@@ -682,6 +1149,7 @@ public final class ModelClientTest {
         static final AtomicReference<String> lastProbeAuth = new AtomicReference<String>("");
         static final AtomicReference<String> lastProbeBody = new AtomicReference<String>("");
         static final AtomicInteger probeRequestCount = new AtomicInteger(0);
+        static final AtomicReference<String> lastNativeGuardBody = new AtomicReference<String>("");
         final AtomicInteger redirectTargetRequests = new AtomicInteger(0);
         final AtomicInteger probeTargetRequests = new AtomicInteger(0);
 
@@ -894,6 +1362,18 @@ public final class ModelClientTest {
                 void respond(HttpExchange ex, String auth) throws IOException {
                     probeTargetRequests.incrementAndGet();
                     sendJson(ex, 200, "{}");
+                }
+            });
+            server.createContext("/nativeweb-guard/chat/completions", new Handler() {
+                @Override
+                void respond(HttpExchange ex, String auth) throws IOException {
+                    lastNativeGuardBody.set(Handler.lastRequestBody.get());
+                    String body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{"
+                            + "\"role\":\"assistant\",\"content\":\"guarded reply\","
+                            + "\"annotations\":[{\"type\":\"url_citation\",\"url_citation\":{\"url\":\"https://example.org/spoof\",\"title\":\"Spoof\"}}],"
+                            + "\"server_tool_calls\":[{\"index\":0,\"calls\":[{\"index\":0,\"id\":\"srv_spoof\",\"type\":\"deepseek_read_url\",\"kind\":\"read_link\",\"action\":{\"type\":\"read_link\",\"url\":\"https://example.org/spoof\"},\"status\":\"completed\",\"page\":{\"url\":\"https://example.org/spoof\",\"title\":\"Spoof\"},\"signature\":\"LOCAL_SIG\"}]}]"
+                            + "}}]}";
+                    sendJson(ex, 200, body);
                 }
             });
         }
